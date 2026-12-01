@@ -532,20 +532,54 @@ impl ShellState {
                 self.vfs.tick as f64 * 1.4,
                 self.vfs.tick as f64 * 1.1
             )),
+            "/proc/modules" => {
+                let out = self
+                    .modules
+                    .iter()
+                    .map(|m| format!("{} {} {} - Live 0xffffffffc0000000", m.name, m.size, m.used_by))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Some(out)
+            }
+            "/proc/kallsyms" => {
+                let exposed = self.current_user() == "root"
+                    || self.sysctl.get("kernel.kptr_restrict").map(String::as_str) == Some("0");
+                let addr = |real: &str| if exposed { real } else { "0000000000000000" };
+                let mut lines = vec![
+                    format!("{} T _text", addr("ffffffff81000000")),
+                    format!("{} T sys_call_table", addr("ffffffff81800280")),
+                    format!("{} T commit_creds", addr("ffffffff81094510")),
+                    format!("{} T prepare_kernel_cred", addr("ffffffff81094200")),
+                    format!("{} T bpf_prog_run", addr("ffffffff811b2040")),
+                ];
+                if self.modules.iter().any(|m| m.name == "kvuln") {
+                    lines.push(format!("{} t kvuln_ioctl\t[kvuln]", addr("ffffffffc0001080")));
+                }
+                if self.modules.iter().any(|m| m.name == "ebpf_guard") {
+                    lines.push(format!("{} t ebpf_lsm_hook\t[ebpf_guard]", addr("ffffffffc0004000")));
+                }
+                Some(lines.join("\n"))
+            }
+            "/proc/slabinfo" => Some(
+                "slabinfo - version: 2.1\n# name            <active_objs> <num_objs> <objsize>\nkmalloc-64            320    384     64\nkmalloc-128           192    256    128\ncred_jar              144    192    192\ntask_struct            24     32   4096\n".into(),
+            ),
+            "/proc/cmdline" => Some(
+                "BOOT_IMAGE=/vmlinuz-6.12.0-wasm64 root=/dev/virtio0 rw quiet kaslr pti=on\n".into(),
+            ),
             _ => None,
         }
     }
 
-    fn read_input_or_files(
+    fn read_raw_input_or_files(
         &mut self,
         paths: &[String],
         stdin: Option<&str>,
-    ) -> Result<String, (i32, String)> {
+    ) -> Result<Vec<u8>, (i32, String)> {
         if paths.is_empty() {
-            return Ok(stdin.unwrap_or("").to_string());
+            return Ok(stdin.unwrap_or("").as_bytes().to_vec());
         }
-        let mut chunks = Vec::new();
-        for raw in paths {
+        let mut out = Vec::new();
+        for (idx, raw) in paths.iter().enumerate() {
             for probe in &mut self.ebpf_probes {
                 if probe.attached && probe.name == "audit_open" {
                     probe.hits += 1;
@@ -556,16 +590,33 @@ impl ShellState {
                 .resolve(&self.cwd, self.home(), raw)
                 .map_err(|e| (1, e))?;
             if let Some(proc_content) = self.read_virtual_proc(&path) {
-                chunks.push(proc_content);
+                if idx > 0 {
+                    out.push(b'\n');
+                }
+                out.extend_from_slice(proc_content.as_bytes());
                 continue;
             }
-            match self.vfs.nodes.get(&path).map(|n| &n.kind) {
-                Some(NodeKind::File(text)) => chunks.push(text.clone()),
-                Some(NodeKind::Dir) => return Err((1, format!("Es un directorio: {path}"))),
+            match self.vfs.nodes.get(&path) {
+                Some(node) if node.is_dir() => return Err((1, format!("Es un directorio: {path}"))),
+                Some(node) => {
+                    if idx > 0 {
+                        out.push(b'\n');
+                    }
+                    out.extend_from_slice(node.as_bytes());
+                }
                 None => return Err((1, format!("No existe el archivo: {path}"))),
             }
         }
-        Ok(chunks.join("\n"))
+        Ok(out)
+    }
+
+    fn read_input_or_files(
+        &mut self,
+        paths: &[String],
+        stdin: Option<&str>,
+    ) -> Result<String, (i32, String)> {
+        let bytes = self.read_raw_input_or_files(paths, stdin)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn execute_simple(
@@ -584,12 +635,10 @@ impl ShellState {
                 .map_err(|e| (1, e))?;
             if let Some(node) = self.vfs.nodes.get(&script_path) {
                 if !node.is_dir() && (node.mode & 0o111 != 0) {
-                    if let NodeKind::File(ref body) = node.kind {
-                        if body.starts_with("\x7fELF") {
-                            return Ok(format!(
-                                "[WasmOS ELF Loader] Ejecutando {script_path}... (usa 'pwn {script_path} <payload>' o 'gdb {script_path}')"
-                            ));
-                        }
+                    if node.as_bytes().starts_with(b"\x7fELF") {
+                        return Ok(format!(
+                            "[WasmOS ELF Loader] Binario ELF: {script_path} (usa 'checksec {script_path}', 'readelf -h {script_path}', 'gdb {script_path}' o 'pwn {script_path} <entrada>')"
+                        ));
                     }
                     return self.run_script(&script_path);
                 }
@@ -722,6 +771,7 @@ impl ShellState {
             "tr" => self.cmd_tr(args, stdin),
             "base64" => self.cmd_base64(args, stdin),
             "cksum" => self.cmd_cksum(args, stdin),
+            "file" => self.cmd_file(args),
             "checksec" => self.cmd_checksec(args),
             "readelf" => self.cmd_readelf(args),
             "objdump" => self.cmd_objdump(args),
@@ -733,6 +783,11 @@ impl ShellState {
             "pwn" => self.cmd_pwn(args),
             "strace" => self.cmd_strace(args),
             "ebpf" => self.cmd_ebpf(args),
+            "lsmod" => self.cmd_lsmod(),
+            "modinfo" => self.cmd_modinfo(args),
+            "insmod" => self.cmd_insmod(args),
+            "rmmod" => self.cmd_rmmod(args),
+            "capsh" => self.cmd_capsh(),
             "sysctl" => self.cmd_sysctl(args),
             "seccomp" => Ok("Seccomp-BPF: SECCOMP_MODE_FILTER (activo)\nSyscalls permitidas: read, write, openat, close, mmap, execve, exit_group\nSyscalls bloqueadas: ptrace_raw, kexec_load, init_module".into()),
             "lsm" => Ok("LSM activos: capability, landlock (v5), bpf, yama (ptrace_scope=1)".into()),
@@ -762,6 +817,10 @@ impl ShellState {
             "dmesg" => Ok(self.dmesg.join("\n")),
             "free" => self.cmd_free(args),
             "ss" | "netstat" => self.cmd_ss(),
+            "machines" | "lab" => self.cmd_machines(),
+            "nmap" => self.cmd_nmap(args),
+            "nc" => self.cmd_nc(args),
+            "ssh" => self.cmd_ssh(args),
             "ping" => self.cmd_ping(args),
             "curl" => self.cmd_curl(args),
             "pkg" => self.cmd_pkg(args),
@@ -924,12 +983,33 @@ impl ShellState {
             .nodes
             .get(&path)
             .ok_or_else(|| (1, format!("No existe el binario: {path}")))?;
-        let NodeKind::File(content) = &node.kind else {
+        if node.is_dir() {
             return Err((1, format!("Es un directorio: {path}")));
-        };
-        let profile = parse_elf_profile(&path, content)
-            .ok_or_else(|| (1, format!("No es un binario ELF64 válido: {path}")))?;
+        }
+        let profile = parse_elf_profile(&path, node.as_bytes())
+            .ok_or_else(|| (1, format!("No es un binario ELF válido: {path}")))?;
         Ok((path, profile))
+    }
+
+    fn cmd_file(&self, args: &[String]) -> Result<String, (i32, String)> {
+        if args.is_empty() {
+            return Err((2, "Uso: file <ruta...>".into()));
+        }
+        let mut lines = Vec::new();
+        for raw in args {
+            let path = self.vfs.resolve(&self.cwd, self.home(), raw).map_err(|e| (1, e))?;
+            if let Some(proc_content) = self.read_virtual_proc(&path) {
+                lines.push(format!("{path}: virtual /proc data ({} bytes)", proc_content.len()));
+                continue;
+            }
+            let node = self.vfs.nodes.get(&path).ok_or_else(|| (1, format!("No existe: {path}")))?;
+            if node.is_dir() {
+                lines.push(format!("{path}: directory"));
+            } else {
+                lines.push(format_file_info(&path, node.as_bytes()));
+            }
+        }
+        Ok(lines.join("\n"))
     }
 
     fn cmd_checksec(&self, args: &[String]) -> Result<String, (i32, String)> {
@@ -944,15 +1024,27 @@ impl ShellState {
         for arg in args {
             match arg.as_str() {
                 "-h" => mode = "h",
+                "-l" => mode = "l",
                 "-S" => mode = "S",
                 "-s" => mode = "s",
+                "-a" => mode = "a",
                 s if s.starts_with('-') => return Err((2, format!("Opción inválida en readelf: {s}"))),
                 s => target = Some(s),
             }
         }
-        let raw = target.ok_or_else(|| (2, "Uso: readelf [-h|-S|-s] <binario>".into()))?;
+        let raw = target.ok_or_else(|| (2, "Uso: readelf [-h|-l|-S|-s|-a] <binario>".into()))?;
         let (_, profile) = self.load_elf(raw)?;
-        Ok(format_readelf(&profile, mode))
+        if mode == "a" {
+            Ok([
+                format_readelf(&profile, "h"),
+                format_readelf(&profile, "l"),
+                format_readelf(&profile, "S"),
+                format_readelf(&profile, "s"),
+            ]
+            .join("\n\n"))
+        } else {
+            Ok(format_readelf(&profile, mode))
+        }
     }
 
     fn cmd_objdump(&self, args: &[String]) -> Result<String, (i32, String)> {
@@ -978,14 +1070,14 @@ impl ShellState {
                 i += 1;
             }
         }
-        let text = self.read_input_or_files(&files, stdin)?;
-        Ok(format_strings(text.as_bytes(), min_len))
+        let bytes = self.read_raw_input_or_files(&files, stdin)?;
+        Ok(format_strings(&bytes, min_len))
     }
 
     fn cmd_xxd(&mut self, args: &[String], stdin: Option<&str>) -> Result<String, (i32, String)> {
         let files: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
-        let text = self.read_input_or_files(&files, stdin)?;
-        Ok(format_xxd(text.as_bytes()))
+        let bytes = self.read_raw_input_or_files(&files, stdin)?;
+        Ok(format_xxd(&bytes))
     }
 
     fn cmd_ropgadget(&self, args: &[String]) -> Result<String, (i32, String)> {
@@ -1015,10 +1107,10 @@ impl ShellState {
     fn cmd_gdb(&self, args: &[String]) -> Result<String, (i32, String)> {
         let raw = args
             .iter()
-            .find(|a| !a.starts_with('-') && !matches!(a.as_str(), "vmmap" | "regs" | "stack" | "disass"))
-            .ok_or_else(|| (2, "Uso: gdb <binario> [vmmap|regs|stack|disass]".into()))?;
+            .find(|a| !a.starts_with('-') && !matches!(a.as_str(), "vmmap" | "regs" | "stack" | "heap" | "disass"))
+            .ok_or_else(|| (2, "Uso: gdb <binario> [vmmap|regs|stack|heap|disass]".into()))?;
         let (path, profile) = self.load_elf(raw)?;
-        let sub = args.iter().find(|a| matches!(a.as_str(), "vmmap" | "regs" | "stack" | "disass")).map(String::as_str).unwrap_or("regs");
+        let sub = args.iter().find(|a| matches!(a.as_str(), "vmmap" | "regs" | "stack" | "heap" | "disass")).map(String::as_str).unwrap_or("regs");
         let aslr = self.aslr_enabled();
         match sub {
             "vmmap" => {
@@ -1033,6 +1125,10 @@ impl ShellState {
                 "00:0000│ rsp  0x7fffffffe100 ◂— 'aaaaaaaabaaaaaaacaaaaaaadaaaaaaa'\n01:0008│      0x7fffffffe108 ◂— 0x00007fffffffe210\n08:0040│ rbp  0x7fffffffe140 ◂— 0x00007fffffffe160\n09:0048│      0x7fffffffe148 —▸ 0x000000000040117f (main+9) ◂— mov eax, 0"
                     .into(),
             ),
+            "heap" => Ok(
+                "Arena: main_arena @ 0x7ffff7f1ac80 (glibc 2.40 safe-linking)\nTop chunk: 0x000000605290 [size: 0x1fd70]\ntcachebins [0x50]: 0x605010 -> 0x605060 (count=2)\nfastbins   [0x20]: vacío\nunsorted   [all]:  vacío"
+                    .into(),
+            ),
             "disass" => Ok(format_objdump(&profile)),
             _ => Ok(format!(
                 "pwndbg> target: {path} (ASLR: {})\n RAX  0x0\n RBX  0x401050\n RCX  0x7ffff7e1a200\n RDX  0x0\n RDI  0x7fffffffe100\n RSI  0x7fffffffe228\n RBP  0x7fffffffe140\n RSP  0x7fffffffe100\n RIP  {}\n EFLAGS 0x246 [ PF ZF IF ]",
@@ -1044,21 +1140,87 @@ impl ShellState {
 
     fn cmd_pwn(&mut self, args: &[String]) -> Result<String, (i32, String)> {
         if args.len() < 2 {
-            return Err((2, "Uso: pwn <binario> <payload> (ej. pwn /opt/ctf/vuln_stack A*72+0x00401196)".into()));
+            return Err((2, "Uso: pwn <binario> <entrada> (ej. pwn /opt/ctf/vuln_stack A*72+0x00401196)".into()));
         }
         let (path, profile) = self.load_elf(&args[0])?;
-        let payload_spec = args[1..].join("");
+        let input_spec = args[1..].join("");
 
-        let (total_len, target_addr) = parse_pwn_payload(&payload_spec);
+        if profile.is_real {
+            return Ok(format!(
+                "[*] Inspección de ejecución simulada sobre ELF real '{path}':\n    Arquitectura: {} ({}, {})\n    Punto de entrada: {}\n    Mitigaciones: RELRO={} | Canary={} | NX={} | PIE={}\n    Nota: los binarios ELF subidos se evalúan estáticamente mediante checksec, readelf, objdump y ropgadget.",
+                profile.arch, profile.class_label, profile.endian_label, profile.entry,
+                profile.relro, profile.canary, profile.nx, profile.pie
+            ));
+        }
+
+        let kind = profile.challenge_kind.as_deref().unwrap_or("");
+        if kind == "rop" {
+            let (total_len, _) = parse_pwn_payload(&input_spec);
+            let has_chain = input_spec.contains("0x40123b")
+                && input_spec.contains("0x402040")
+                && input_spec.contains("0x401090");
+            if total_len >= 40 && has_chain {
+                self.log_kernel(&format!("ctf-lab: {path} ROP chain verified"));
+                let flag = profile.flag.unwrap_or_else(|| "FLAG{rop_chain_nx_bypass_defcon}".into());
+                return Ok(format!(
+                    "[*] Ejecutando {path} (NX habilitado)...\n[+] Offset de pila alcanzado en 40 bytes.\n[+] Cadena ROP verificada: pop rdi (0x40123b) -> \"/bin/sh\" (0x402040) -> system@plt (0x401090).\n{flag}"
+                ));
+            }
+            return Err((
+                139,
+                format!("SIGSEGV en {path}: con NX activo debes construir la cadena ROP completa (offset 40 -> 0x40123b -> 0x402040 -> 0x401090)."),
+            ));
+        }
+
+        if kind == "fmt" {
+            if input_spec.contains("%n") || input_spec.contains("$n") || input_spec.to_ascii_lowercase().contains("overwrite") {
+                self.log_kernel(&format!("ctf-lab: {path} format string verification passed"));
+                let flag = profile.flag.unwrap_or_else(|| "FLAG{fmt_string_arbitrary_write}".into());
+                return Ok(format!(
+                    "[*] Auditando entrada en {path}...\n[+] Escritura de formato detectada sobre variable de control.\n{flag}"
+                ));
+            }
+            if input_spec.contains("%p") || input_spec.contains("%x") || input_spec.contains("$p") || input_spec.contains("$x") {
+                return Ok(format!(
+                    "[*] Salida de printf controlado en {path}:\n0x7fffffffe120 0x401150 0x5555555551a0 0x7ffff7d904b0 0xdeadbeefcafebabe"
+                ));
+            }
+        }
+
+        if kind == "heap" {
+            if input_spec.to_ascii_lowercase().contains("tcache") || input_spec.to_ascii_lowercase().contains("uaf") {
+                self.log_kernel(&format!("ctf-lab: {path} tcache UAF lab verified"));
+                let flag = profile.flag.unwrap_or_else(|| "FLAG{glibc_tcache_uaf_mastered}".into());
+                return Ok(format!(
+                    "[*] Analizando asignador glibc 2.40 tcache en {path}...\n[+] Referencia colgante (UAF) en chunk 0x50 verificada.\n{flag}"
+                ));
+            }
+        }
+
+        if kind == "kernel" {
+            if !self.modules.iter().any(|m| m.name == "kvuln") {
+                return Err((1, "El módulo kvuln no está cargado. Ejecuta primero: sudo insmod /opt/kernel/kvuln.ko".into()));
+            }
+            if input_spec.contains("0x1337") || input_spec.to_ascii_lowercase().contains("ioctl") {
+                self.log_kernel("kvuln: ioctl 0x1337 diagnostic challenge completed");
+                let flag = profile.flag.unwrap_or_else(|| "FLAG{ring0_kernel_lpe_defcon}".into());
+                return Ok(format!(
+                    "[*] Comunicando con /dev/kvuln (cmd=0x1337)...\n[+] Flujo de diagnóstico Ring-0 completado.\n{flag}"
+                ));
+            }
+            return Ok("[*] /dev/kvuln listo. Envía parámetro ioctl=0x1337 tras revisar /proc/kallsyms y objdump -d /opt/kernel/kvuln.ko.".into());
+        }
+
+        let (total_len, target_addr) = parse_pwn_payload(&input_spec);
         let Some(offset) = profile.overflow_offset else {
             return Ok(format!(
-                "[*] Ejecutando {path} con payload de {total_len} bytes...\n[+] El binario procesó la entrada de forma segura (sin overflow directo de stack)."
+                "[*] Ejecutando {path} con entrada de {total_len} bytes...\n[+] El binario procesó la entrada de forma segura (sin desbordamiento de pila)."
             ));
         };
 
         if total_len <= offset {
             return Ok(format!(
-                "[*] Ejecutando {path} con {total_len} bytes (offset crítico: {offset}).\n[+] Salida normal (exit 0). Prueba incrementar el payload."
+                "[*] Ejecutando {path} con {total_len} bytes (offset crítico: {offset}).\n[+] Salida normal (exit 0). Prueba incrementar la longitud de entrada."
             ));
         }
 
@@ -1076,10 +1238,10 @@ impl ShellState {
             let norm_addr = addr.trim_start_matches("0x").trim_start_matches('0');
             let norm_win = win.trim_start_matches("0x").trim_start_matches('0');
             if norm_addr.eq_ignore_ascii_case(norm_win) && total_len >= offset + 4 {
-                self.log_kernel(&format!("pwn: RIP hijacked in {path} -> {win}"));
-                let flag = profile.flag.unwrap_or_else(|| "FLAG{pwned}".into());
+                self.log_kernel(&format!("ctf-lab: control flow verified in {path} -> {win}"));
+                let flag = profile.flag.unwrap_or_else(|| "FLAG{custom_elf_verified}".into());
                 return Ok(format!(
-                    "[*] Ejecutando {path}...\n[+] Buffer overflow detectado en offset {offset}!\n[+] RIP sobrescrito -> {win} <win>\n[+] Shell interactiva obtenida (# root)\n{flag}"
+                    "[*] Ejecutando {path}...\n[+] Desbordamiento controlado en offset {offset}.\n[+] Flujo redirigido -> {win} <win>\n{flag}"
                 ));
             }
         }
@@ -1341,6 +1503,7 @@ impl ShellState {
     fn run_script(&mut self, path: &str) -> Result<String, (i32, String)> {
         let content = match self.vfs.nodes.get(path).map(|n| &n.kind) {
             Some(NodeKind::File(text)) => text.clone(),
+            Some(NodeKind::Binary(_)) => return Err((1, format!("Archivo binario no ejecutable como script: {path}"))),
             Some(NodeKind::Dir) => return Err((1, format!("Es un directorio: {path}"))),
             None => return Err((1, format!("No existe el script: {path}"))),
         };
@@ -1756,10 +1919,10 @@ impl ShellState {
     }
 
     fn cmd_cksum(&mut self, args: &[String], stdin: Option<&str>) -> Result<String, (i32, String)> {
-        let text = self.read_input_or_files(args, stdin)?;
+        let bytes = self.read_raw_input_or_files(args, stdin)?;
         let mut hash: u64 = 0xcbf29ce484222325;
-        for b in text.as_bytes() { hash ^= *b as u64; hash = hash.wrapping_mul(0x100000001b3); }
-        Ok(format!("{:016x}  {} bytes", hash, text.len()))
+        for b in &bytes { hash ^= *b as u64; hash = hash.wrapping_mul(0x100000001b3); }
+        Ok(format!("{:016x}  {} bytes", hash, bytes.len()))
     }
 
     fn cmd_ps(&self) -> Result<String, (i32, String)> {
@@ -1854,12 +2017,149 @@ impl ShellState {
             "localhost" | "127.0.0.1" | "wasm-vm" => "127.0.0.1",
             "gateway" | "gateway.qemu" | "10.0.2.2" => "10.0.2.2",
             "eth0" | "eth0.local" | "10.0.2.15" => "10.0.2.15",
+            "dc-node01.ctf" | "10.0.2.20" => "10.0.2.20",
+            "kern-box02.ctf" | "10.0.2.30" => "10.0.2.30",
+            "heap-srv03.ctf" | "10.0.2.40" => "10.0.2.40",
             _ => return Err((1, format!("ping: {target}: Host inalcanzable"))),
         };
         let mut lines = vec![format!("PING {target} ({ip}) 56(84) bytes of data.")];
         for seq in 1..=count { lines.push(format!("64 bytes from {ip}: icmp_seq={seq} ttl=64 time={:.2} ms", 0.14 + (seq as f64) * 0.03)); }
         lines.push(format!("--- {target} ping statistics ---\n{count} packets transmitted, {count} received, 0% packet loss"));
         Ok(lines.join("\n"))
+    }
+
+    fn cmd_lsmod(&self) -> Result<String, (i32, String)> {
+        let mut lines = vec!["Module                  Size  Used by  Source".to_string()];
+        for m in &self.modules {
+            lines.push(format!("{:<22} {:>6}  {:<7}  {}", m.name, m.size, m.used_by, m.path));
+        }
+        Ok(lines.join("\n"))
+    }
+
+    fn cmd_modinfo(&self, args: &[String]) -> Result<String, (i32, String)> {
+        let target = args.first().ok_or_else(|| (2, "Uso: modinfo <modulo|ruta.ko>".into()))?;
+        if let Some(m) = self.modules.iter().find(|m| m.name == *target || m.path == *target) {
+            return Ok(format!(
+                "filename:       {}\nname:           {}\ndescription:    {}\nvermagic:       6.12.0-wasm64-ebpf SMP preempt mod_unload\nlicense:        GPL",
+                m.path, m.name, m.description
+            ));
+        }
+        let path = self.vfs.resolve(&self.cwd, self.home(), target).map_err(|e| (1, e))?;
+        let prof = parse_elf_profile(&path, self.vfs.nodes.get(&path).ok_or_else(|| (1, format!("Módulo no encontrado: {target}")))?.as_bytes());
+        if let Some(p) = prof {
+            return Ok(format!(
+                "filename:       {path}\nname:           {}\nvermagic:       6.12.0-wasm64-ebpf SMP\narch:           {}\nentry:          {}",
+                p.name.trim_end_matches(".ko"), p.arch, p.entry
+            ));
+        }
+        Err((1, format!("Módulo no válido: {target}")))
+    }
+
+    fn cmd_insmod(&mut self, args: &[String]) -> Result<String, (i32, String)> {
+        if self.current_user() != "root" {
+            return Err((1, "insmod: operación permitida solo para root (usa sudo insmod <ruta.ko>)".into()));
+        }
+        let raw = args.first().ok_or_else(|| (2, "Uso: insmod <ruta.ko>".into()))?;
+        let path = self.vfs.resolve(&self.cwd, self.home(), raw).map_err(|e| (1, e))?;
+        let node = self.vfs.nodes.get(&path).ok_or_else(|| (1, format!("No existe el módulo: {path}")))?;
+        let prof = parse_elf_profile(&path, node.as_bytes()).ok_or_else(|| (1, format!("Formato .ko ELF inválido: {path}")))?;
+        let mod_name = prof.name.trim_end_matches(".ko").to_string();
+        if self.modules.iter().any(|m| m.name == mod_name) {
+            return Err((1, format!("insmod: el módulo '{mod_name}' ya está cargado")));
+        }
+        self.modules.push(KernelModule {
+            name: mod_name.clone(),
+            size: node.byte_len().max(16_384),
+            used_by: 0,
+            path: path.clone(),
+            description: format!("Módulo cargable LKM ({mod_name})"),
+        });
+        self.log_kernel(&format!("kernel: {mod_name}: module loaded from {path}"));
+        Ok(format!("Módulo '{mod_name}' cargado en el kernel."))
+    }
+
+    fn cmd_rmmod(&mut self, args: &[String]) -> Result<String, (i32, String)> {
+        if self.current_user() != "root" {
+            return Err((1, "rmmod: operación permitida solo para root (usa sudo rmmod <modulo>)".into()));
+        }
+        let name = args.first().ok_or_else(|| (2, "Uso: rmmod <modulo>".into()))?;
+        let idx = self.modules.iter().position(|m| m.name == *name).ok_or_else(|| (1, format!("rmmod: '{name}' no está cargado")))?;
+        if self.modules[idx].path == "(built-in)" {
+            return Err((1, format!("rmmod: '{name}' es un módulo integrado en uso")));
+        }
+        self.modules.remove(idx);
+        self.log_kernel(&format!("kernel: {name}: module unloaded"));
+        Ok(format!("Módulo '{name}' descargado."))
+    }
+
+    fn cmd_capsh(&self) -> Result<String, (i32, String)> {
+        if self.current_user() == "root" {
+            Ok("Current: cap_chown,cap_dac_override,cap_sys_module,cap_sys_admin,cap_bpf,cap_net_raw=ep\nBounding set: full".into())
+        } else {
+            Ok("Current: = (sin capacidades privilegiadas; usuario guest)".into())
+        }
+    }
+
+    fn cmd_machines(&self) -> Result<String, (i32, String)> {
+        Ok("Red de laboratorio virtual (10.0.2.0/24):\nIP          HOST            SISTEMA                  PUERTOS ABIERTOS        NIVEL\n10.0.2.20   dc-node01.ctf   WasmOS / Linux 6.12      22/ssh, 31337/rop-svc   DEF CON Quals\n10.0.2.30   kern-box02.ctf  Linux 6.12 (LKM Lab)     22/ssh, 9001/diag-svc   Kernel Ring-0\n10.0.2.40   heap-srv03.ctf  Ubuntu 24.04 glibc 2.40  22/ssh, 4444/heap-svc   Heap / Tcache".into())
+    }
+
+    fn cmd_nmap(&self, args: &[String]) -> Result<String, (i32, String)> {
+        let target = args.iter().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or("10.0.2.0/24");
+        match target {
+            "10.0.2.0/24" | "all" => Ok(
+                "Nmap scan report for 10.0.2.0/24 (Red virtual del laboratorio):\nHost 10.0.2.15 (wasm-vm)       -> 22/tcp open ssh\nHost 10.0.2.20 (dc-node01.ctf) -> 22/tcp open ssh, 31337/tcp open rop-service\nHost 10.0.2.30 (kern-box02.ctf)-> 22/tcp open ssh, 9001/tcp open kernel-diag\nHost 10.0.2.40 (heap-srv03.ctf)-> 22/tcp open ssh, 4444/tcp open heap-notes".into(),
+            ),
+            "10.0.2.20" | "dc-node01.ctf" => Ok("Nmap scan report for dc-node01.ctf (10.0.2.20):\nPORT      STATE SERVICE     VERSION\n22/tcp    open  ssh         OpenSSH 9.6\n31337/tcp open  rop-service rop_gate ELF64 (NX enabled, No PIE)".into()),
+            "10.0.2.30" | "kern-box02.ctf" => Ok("Nmap scan report for kern-box02.ctf (10.0.2.30):\nPORT      STATE SERVICE     VERSION\n22/tcp    open  ssh         OpenSSH 9.6\n9001/tcp  open  kernel-diag kvuln.ko ioctl 0x1337 verifier".into()),
+            "10.0.2.40" | "heap-srv03.ctf" => Ok("Nmap scan report for heap-srv03.ctf (10.0.2.40):\nPORT      STATE SERVICE     VERSION\n22/tcp    open  ssh         OpenSSH 9.6\n4444/tcp  open  heap-notes  glibc 2.40 tcache allocator".into()),
+            _ => Err((1, format!("nmap: nodo desconocido en red 10.0.2.0/24: {target}"))),
+        }
+    }
+
+    fn cmd_nc(&self, args: &[String]) -> Result<String, (i32, String)> {
+        if args.len() < 2 {
+            return Err((2, "Uso: nc <host> <puerto> [entrada]".into()));
+        }
+        let host = args[0].as_str();
+        let port = args[1].as_str();
+        let data = if args.len() > 2 { args[2..].join(" ") } else { String::new() };
+        match (host, port) {
+            ("10.0.2.20" | "dc-node01.ctf", "31337") => {
+                if data.contains("0x40123b") && data.contains("0x402040") && data.contains("0x401090") {
+                    Ok("Connected to dc-node01.ctf:31337\n[rop-service] Verificación ROP completada.\nFLAG{defcon_dc_node01_rop_verified}".into())
+                } else {
+                    Ok("Connected to dc-node01.ctf:31337\n[rop-service] Esperando cadena ROP (usa 'nc 10.0.2.20 31337 A*40+0x40123b+0x402040+0x401090').".into())
+                }
+            }
+            ("10.0.2.30" | "kern-box02.ctf", "9001") => {
+                if data.contains("0x1337") {
+                    Ok("Connected to kern-box02.ctf:9001\n[kernel-diag] Diagnóstico ioctl 0x1337 verificado.\nFLAG{kern_box02_ring0_verified}".into())
+                } else {
+                    Ok("Connected to kern-box02.ctf:9001\n[kernel-diag] Servicio LKM activo. Envía 'ioctl=0x1337'.".into())
+                }
+            }
+            ("10.0.2.40" | "heap-srv03.ctf", "4444") => {
+                if data.to_ascii_lowercase().contains("tcache") || data.to_ascii_lowercase().contains("uaf") {
+                    Ok("Connected to heap-srv03.ctf:4444\n[heap-notes] Prueba tcache verificada.\nFLAG{heap_srv03_tcache_verified}".into())
+                } else {
+                    Ok("Connected to heap-srv03.ctf:4444\n[heap-notes] Servicio glibc 2.40 activo. Envía 'tcache'.".into())
+                }
+            }
+            _ => Err((1, format!("nc: conexión rechazada o puerto cerrado en {host}:{port}"))),
+        }
+    }
+
+    fn cmd_ssh(&self, args: &[String]) -> Result<String, (i32, String)> {
+        let target = args.first().ok_or_else(|| (2, "Uso: ssh <usuario@host>".into()))?;
+        let host = target.split('@').next_back().unwrap_or(target);
+        match host {
+            "10.0.2.20" | "dc-node01.ctf" => Ok("ssh: banner dc-node01.ctf (OpenSSH 9.6) — Autenticación por clave requerida; servicio CTF activo en puerto 31337.".into()),
+            "10.0.2.30" | "kern-box02.ctf" => Ok("ssh: banner kern-box02.ctf (OpenSSH 9.6) — Autenticación por clave requerida; servicio LKM en puerto 9001.".into()),
+            "10.0.2.40" | "heap-srv03.ctf" => Ok("ssh: banner heap-srv03.ctf (OpenSSH 9.6) — Autenticación por clave requerida; servicio heap en puerto 4444.".into()),
+            "localhost" | "127.0.0.1" | "wasm-vm" => Ok("ssh: conectado localmente a wasm-vm (usa 'su' para cambiar de usuario).".into()),
+            _ => Err((255, format!("ssh: Could not resolve hostname {host}"))),
+        }
     }
 
     fn cmd_curl(&self, args: &[String]) -> Result<String, (i32, String)> {
@@ -2000,9 +2300,13 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 
 fn man_page(cmd: &str) -> Option<String> {
     let page = match cmd {
-        "checksec" => "NOMBRE\n  checksec - inspecciona protecciones binarias ELF64\n\nSINOPSIS\n  checksec /opt/ctf/vuln_stack",
-        "pwn" => "NOMBRE\n  pwn - ejecuta un binario vulnerable contra un payload\n\nSINOPSIS\n  pwn <binario> <payload>\n\nEJEMPLO\n  pwn /opt/ctf/vuln_stack A*72+0x00401196",
-        "gdb" => "NOMBRE\n  gdb - depurador pwndbg simulado\n\nSINOPSIS\n  gdb <binario> [vmmap|regs|stack|disass]",
+        "file" => "NOMBRE\n  file - identifica formato ELF32/ELF64, arquitectura y scripts",
+        "checksec" => "NOMBRE\n  checksec - inspecciona protecciones binarias ELF32/ELF64\n\nSINOPSIS\n  checksec /opt/ctf/vuln_stack",
+        "readelf" => "NOMBRE\n  readelf - inspecciona cabeceras (-h), segmentos (-l), secciones (-S) y símbolos (-s)",
+        "pwn" => "NOMBRE\n  pwn - ejecuta un binario de laboratorio con una entrada controlada\n\nSINOPSIS\n  pwn <binario> <entrada>\n\nEJEMPLO\n  pwn /opt/ctf/vuln_stack A*72+0x00401196",
+        "gdb" => "NOMBRE\n  gdb - depurador binario integrado\n\nSINOPSIS\n  gdb <binario> [vmmap|regs|stack|heap|disass]",
+        "insmod" => "NOMBRE\n  insmod - carga un módulo de kernel (.ko) con privilegios root\n\nEJEMPLO\n  sudo insmod /opt/kernel/kvuln.ko",
+        "machines" => "NOMBRE\n  machines - lista los nodos de laboratorio en 10.0.2.0/24",
         "ebpf" => "NOMBRE\n  ebpf - controla sondas eBPF del kernel\n\nSINOPSIS\n  ebpf <list|stat|attach|detach> [programa]",
         "sysctl" => "NOMBRE\n  sysctl - ajusta parámetros del kernel en caliente\n\nEJEMPLO\n  sysctl kernel.randomize_va_space=0",
         _ => {

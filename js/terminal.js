@@ -31,17 +31,23 @@ const COMMAND_LIST = [
   ['tr', 'tr <origen> <destino>', 'Sustituye caracteres de la entrada estándar'],
   ['base64', 'base64 [-d] [archivo]', 'Codifica o decodifica en Base64'],
   ['cksum', 'cksum [archivo]', 'Calcula suma de verificación del contenido'],
+  ['file', 'file <ruta...>', 'Identifica el tipo de archivo y cabecera ELF'],
   ['checksec', 'checksec <binario>', 'Analiza mitigaciones ELF (RELRO, Canary, NX, PIE, CET)'],
-  ['readelf', 'readelf [-h|-S|-s] <binario>', 'Inspecciona cabeceras, secciones y símbolos ELF'],
+  ['readelf', 'readelf [-h|-l|-S|-s|-a] <binario>', 'Inspecciona cabeceras, segmentos, secciones y símbolos ELF'],
   ['objdump', 'objdump [-d] <binario>', 'Desensambla la sección .text del binario'],
   ['strings', 'strings [-n N] <archivo>', 'Extrae cadenas ASCII imprimibles del archivo'],
   ['xxd', 'xxd [archivo]', 'Volcado hexadecimal y ASCII byte a byte'],
   ['ropgadget', 'ropgadget <binario>', 'Busca gadgets ROP ejecutables en .text'],
   ['cyclic', 'cyclic <N> | cyclic -l <patron>', 'Genera patrón De Bruijn o calcula offset'],
-  ['gdb', 'gdb <binario> [vmmap|regs|stack|disass]', 'Depurador PWN estilo pwndbg'],
-  ['pwn', 'pwn <binario> <payload>', 'Ejecuta binario vulnerable contra payload de exploit'],
+  ['gdb', 'gdb <binario> [vmmap|regs|stack|heap|disass]', 'Depurador binario estilo pwndbg'],
+  ['pwn', 'pwn <binario> <entrada>', 'Ejecuta binario de laboratorio con entrada controlada'],
   ['strace', 'strace <comando...>', 'Traza llamadas al sistema emitidas por un comando'],
   ['ebpf', 'ebpf <list|stat|attach|detach>', 'Inspecciona sondas eBPF del kernel en vivo'],
+  ['lsmod', 'lsmod', 'Lista los módulos cargados en el kernel'],
+  ['modinfo', 'modinfo <modulo|ruta.ko>', 'Muestra metadatos de un módulo del kernel'],
+  ['insmod', 'insmod <ruta.ko>', 'Carga un módulo .ko en el kernel virtual'],
+  ['rmmod', 'rmmod <modulo>', 'Descarga un módulo cargado del kernel'],
+  ['capsh', 'capsh', 'Muestra capacidades POSIX del proceso actual'],
   ['sysctl', 'sysctl [-a | clave | clave=valor]', 'Lee o ajusta parámetros del kernel (ASLR, etc.)'],
   ['seccomp', 'seccomp', 'Muestra perfil de filtrado de syscalls Seccomp-BPF'],
   ['lsm', 'lsm', 'Muestra módulos de seguridad del kernel (Landlock/BPF)'],
@@ -57,6 +63,10 @@ const COMMAND_LIST = [
   ['dmesg', 'dmesg', 'Muestra el búfer de mensajes del kernel'],
   ['free', 'free [-h]', 'Muestra la memoria RAM virtual usada y disponible'],
   ['ss', 'ss', 'Muestra puertos TCP escuchando en la VM'],
+  ['machines', 'machines', 'Lista los nodos virtuales del laboratorio (10.0.2.0/24)'],
+  ['nmap', 'nmap <host|subred>', 'Escanea puertos y servicios en la red de laboratorio'],
+  ['nc', 'nc <host> <puerto> [entrada]', 'Conecta a un servicio TCP del laboratorio virtual'],
+  ['ssh', 'ssh <usuario@host>', 'Inicia sesión remota sobre un nodo del laboratorio'],
   ['ping', 'ping [-c N] <host>', 'Envía paquetes ICMP simulados a un host'],
   ['curl', 'curl [-I] <url>', 'Realiza peticiones HTTP contra servicios de la VM'],
   ['pkg', 'pkg <list|install|remove> [paquete]', 'Gestor de paquetes virtuales de WasmOS'],
@@ -92,6 +102,22 @@ function fileName(path) {
   if (path === '/') return '/';
   const idx = path.lastIndexOf('/');
   return idx === -1 ? path : path.slice(idx + 1);
+}
+
+function nodeBytes(node) {
+  if (!node || node.type === 'dir') return new Uint8Array(0);
+  if (node.type === 'binary') return node.bytes ?? new Uint8Array(0);
+  return utf8Enc.encode(node.content ?? '');
+}
+
+function nodeByteLen(node) {
+  if (!node || node.type === 'dir') return 0;
+  if (node.type === 'binary') return node.bytes ? node.bytes.length : 0;
+  return utf8Len(node.content ?? '');
+}
+
+function isElfBytes(bytes) {
+  return bytes.length >= 4 && bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46;
 }
 
 function formatMode(node) {
@@ -151,8 +177,78 @@ function expandTrSet(spec) {
   return out;
 }
 
-function parseElfProfile(path, content) {
-  if (!content.startsWith('\x7fELF')) return null;
+function readU16(bytes, off, le) {
+  if (off + 2 > bytes.length) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return view.getUint16(off, le);
+}
+
+function readU32(bytes, off, le) {
+  if (off + 4 > bytes.length) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return view.getUint32(off, le);
+}
+
+function readU64(bytes, off, le) {
+  if (off + 8 > bytes.length) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return view.getBigUint64(off, le);
+}
+
+function readCstr(bytes, off) {
+  if (off >= bytes.length) return '';
+  let end = off;
+  const maxEnd = Math.min(bytes.length, off + 256);
+  while (end < maxEnd && bytes[end] !== 0) end += 1;
+  return utf8Dec.decode(bytes.subarray(off, end));
+}
+
+function formatPFlags(f) {
+  return `${f & 4 ? 'R' : ' '}${f & 2 ? 'W' : ' '}${f & 1 ? 'E' : ' '}`;
+}
+
+function formatShFlags(f) {
+  let s = '';
+  if (f & 1n) s += 'W';
+  if (f & 2n) s += 'A';
+  if (f & 4n) s += 'X';
+  return s || '-';
+}
+
+function phdrTypeName(t) {
+  const names = {
+    0: 'NULL', 1: 'LOAD', 2: 'DYNAMIC', 3: 'INTERP', 4: 'NOTE', 5: 'SHLIB', 6: 'PHDR', 7: 'TLS',
+    0x6474e550: 'GNU_EH_FRAME', 0x6474e551: 'GNU_STACK', 0x6474e552: 'GNU_RELRO', 0x6474e553: 'GNU_PROPERTY',
+  };
+  return names[t] ?? `0x${t.toString(16).padStart(8, '0')}`;
+}
+
+function shdrTypeName(t) {
+  const names = {
+    0: 'NULL', 1: 'PROGBITS', 2: 'SYMTAB', 3: 'STRTAB', 4: 'RELA', 5: 'HASH', 6: 'DYNAMIC', 7: 'NOTE',
+    8: 'NOBITS', 9: 'REL', 11: 'DYNSYM', 14: 'INIT_ARRAY', 15: 'FINI_ARRAY',
+    0x6ffffff6: 'GNU_HASH', 0x6ffffffe: 'VERNEED', 0x6fffffff: 'VERSYM',
+  };
+  return names[t] ?? `0x${t.toString(16)}`;
+}
+
+function machineName(m) {
+  const names = {
+    0x03: 'x86 (i386)', 0x28: 'ARM', 0x3e: 'x86-64', 0xb7: 'AArch64', 0xf3: 'RISC-V',
+  };
+  return names[m] ?? `machine(0x${m.toString(16)})`;
+}
+
+function parseElfProfile(path, data) {
+  const bytes = data instanceof Uint8Array ? data : utf8Enc.encode(String(data ?? ''));
+  if (!isElfBytes(bytes)) return null;
+  if (bytes[8] === 0x5b) {
+    return parseSyntheticElf(path, utf8Dec.decode(bytes));
+  }
+  return parseRealElf(path, bytes);
+}
+
+function parseSyntheticElf(path, content) {
   const openIdx = content.indexOf('[');
   const closeIdx = openIdx !== -1 ? content.indexOf(']', openIdx) : -1;
   const meta = openIdx !== -1 && closeIdx !== -1 ? content.slice(openIdx + 1, closeIdx) : '';
@@ -167,31 +263,426 @@ function parseElfProfile(path, content) {
     const endBrace = content.indexOf('}', flagIdx);
     if (endBrace !== -1) flag = content.slice(flagIdx, endBrace + 1);
   }
+  const name = fileName(path);
+  const pie = map.get('PIE') === '1';
+  const nx = map.get('NX') === '1';
+  const canary = map.get('CANARY') === '1';
+  const relro = map.get('RELRO') ?? 'Partial';
+  const cet = map.get('CET') === '1';
+  const entry = map.get('ENTRY') ?? '0x401050';
+  const entryBig = BigInt(entry.startsWith('0x') ? entry : `0x${entry}`);
+  const winAddr = map.get('WIN') ?? null;
   const bufVal = map.get('BUF');
   const parsedBuf = bufVal !== undefined ? Number(bufVal) : null;
+
+  const phdrs = [
+    { pType: 'PHDR', offset: 0x40n, vaddr: 0x400040n, filesz: 0x1f8n, memsz: 0x1f8n, flags: 'R  ' },
+    { pType: 'INTERP', offset: 0x318n, vaddr: 0x400318n, filesz: 0x1cn, memsz: 0x1cn, flags: 'R  ' },
+    { pType: 'LOAD', offset: 0x1000n, vaddr: pie ? 0x1000n : 0x401000n, filesz: 0x540n, memsz: 0x540n, flags: 'R E' },
+    { pType: 'GNU_STACK', offset: 0n, vaddr: 0n, filesz: 0n, memsz: 0n, flags: nx ? 'RW ' : 'RWE' },
+    { pType: 'GNU_RELRO', offset: 0x3df0n, vaddr: 0x403df0n, filesz: 0x210n, memsz: 0x210n, flags: 'R  ' },
+  ];
+
+  const sections = [
+    { name: '.interp', sType: 'PROGBITS', addr: 0x400318n, offset: 0x318n, size: 0x1cn, flags: 'A' },
+    { name: '.text', sType: 'PROGBITS', addr: entryBig, offset: 0x1050n, size: 0x340n, flags: 'AX' },
+    { name: '.rodata', sType: 'PROGBITS', addr: 0x402000n, offset: 0x2000n, size: 0x120n, flags: 'A' },
+    { name: '.got.plt', sType: 'PROGBITS', addr: 0x404000n, offset: 0x4000n, size: 0x48n, flags: 'WA' },
+    { name: '.data', sType: 'PROGBITS', addr: 0x404050n, offset: 0x4050n, size: 0x20n, flags: 'WA' },
+    { name: '.bss', sType: 'NOBITS', addr: 0x404070n, offset: 0x4070n, size: 0x80n, flags: 'WA' },
+  ];
+
+  const symbols = [
+    { value: entryBig, size: 48n, symType: 'FUNC', bind: 'GLOBAL', name: '_start' },
+    { value: 0x401136n, size: 64n, symType: 'FUNC', bind: 'GLOBAL', name: 'vuln' },
+    { value: 0x401176n, size: 32n, symType: 'FUNC', bind: 'GLOBAL', name: 'main' },
+  ];
+  if (winAddr) {
+    symbols.push({ value: BigInt(winAddr), size: 42n, symType: 'FUNC', bind: 'GLOBAL', name: 'win' });
+  }
+  if (name === 'vault_rev') {
+    symbols.push({ value: 0x1120n, size: 58n, symType: 'FUNC', bind: 'GLOBAL', name: 'xor_verify' });
+  }
+  if (name === 'rop_gate') {
+    symbols.push({ value: 0x401090n, size: 16n, symType: 'FUNC', bind: 'GLOBAL', name: 'system@plt' });
+    symbols.push({ value: 0x402040n, size: 8n, symType: 'OBJECT', bind: 'GLOBAL', name: 'bin_sh_str' });
+  }
+  if (name === 'kvuln.ko') {
+    symbols.push({ value: 0xffffffffc0001080n, size: 96n, symType: 'FUNC', bind: 'GLOBAL', name: 'kvuln_ioctl' });
+    symbols.push({ value: 0n, size: 0n, symType: 'NOTYPE', bind: 'GLOBAL', name: 'commit_creds' });
+    symbols.push({ value: 0n, size: 0n, symType: 'NOTYPE', bind: 'GLOBAL', name: 'prepare_kernel_cred' });
+  }
+  symbols.push({ value: 0n, size: 0n, symType: 'FUNC', bind: 'GLOBAL', name: 'gets@GLIBC_2.2.5' });
+  symbols.push({ value: 0n, size: 0n, symType: 'FUNC', bind: 'GLOBAL', name: 'system@GLIBC_2.2.5' });
+
+  const base = pie ? '0x000000000000' : '0x000000000040';
+  const ropGadgets = [
+    `${base}1016 : ret`,
+    `${base}114a : leave ; ret`,
+    `${base}123b : pop rdi ; ret`,
+    `${base}1239 : pop rsi ; pop r15 ; ret`,
+    `${base}1241 : pop rbp ; ret`,
+    `${base}1280 : xor eax, eax ; ret`,
+    `${base}1294 : syscall ; ret`,
+  ];
+
   return {
-    name: fileName(path),
-    pie: map.get('PIE') === '1',
-    nx: map.get('NX') === '1',
-    canary: map.get('CANARY') === '1',
-    relro: map.get('RELRO') ?? 'Partial',
-    cet: map.get('CET') === '1',
-    entry: map.get('ENTRY') ?? '0x401050',
-    winAddr: map.get('WIN') ?? null,
+    name,
+    isReal: false,
+    arch: 'x86-64',
+    classLabel: 'ELF64',
+    endianLabel: 'little',
+    eType: name.endsWith('.ko')
+      ? 'REL (Kernel Module .ko)'
+      : pie
+        ? 'DYN (Position-Independent Executable)'
+        : 'EXEC (Executable file)',
+    pie,
+    nx,
+    canary,
+    relro,
+    cet,
+    stripped: false,
+    interp: name.endsWith('.ko') ? null : '/lib64/ld-linux-x86-64.so.2',
+    entry,
+    winAddr,
     overflowOffset: Number.isInteger(parsedBuf) ? parsedBuf : null,
     flag,
+    challengeKind: map.get('KIND') ?? null,
+    phdrs,
+    sections,
+    symbols,
+    ropGadgets,
+    disassText: null,
   };
+}
+
+function parseRealElf(path, data) {
+  if (data.length < 52) return null;
+  const eiClass = data[4];
+  if (eiClass !== 1 && eiClass !== 2) return null;
+  const is64 = eiClass === 2;
+  if (data[5] !== 1 && data[5] !== 2) return null;
+  const le = data[5] === 1;
+  if (is64 && data.length < 64) return null;
+
+  const eTypeNum = readU16(data, 16, le);
+  const eMachine = readU16(data, 18, le);
+  const eEntry = is64 ? readU64(data, 24, le) : BigInt(readU32(data, 24, le));
+  const ePhoff = is64 ? Number(readU64(data, 32, le)) : readU32(data, 28, le);
+  const eShoff = is64 ? Number(readU64(data, 40, le)) : readU32(data, 32, le);
+  const ePhentsize = readU16(data, is64 ? 54 : 42, le);
+  const ePhnum = readU16(data, is64 ? 56 : 44, le);
+  const eShentsize = readU16(data, is64 ? 58 : 46, le);
+  const eShnum = readU16(data, is64 ? 60 : 48, le);
+  const eShstrndx = readU16(data, is64 ? 62 : 50, le);
+
+  const phdrs = [];
+  let hasGnuStack = false;
+  let stackExec = false;
+  let hasRelro = false;
+  let interp = null;
+  let dynPhOff = null;
+
+  const minPh = is64 ? 56 : 32;
+  if (ePhoff > 0 && ePhentsize >= minPh) {
+    for (let i = 0; i < Math.min(ePhnum, 64); i += 1) {
+      const base = ePhoff + i * ePhentsize;
+      if (base + minPh > data.length) break;
+      const pType = readU32(data, base, le);
+      const pFlags = is64 ? readU32(data, base + 4, le) : readU32(data, base + 24, le);
+      const offset = is64 ? readU64(data, base + 8, le) : BigInt(readU32(data, base + 4, le));
+      const vaddr = is64 ? readU64(data, base + 16, le) : BigInt(readU32(data, base + 8, le));
+      const filesz = is64 ? readU64(data, base + 32, le) : BigInt(readU32(data, base + 16, le));
+      const memsz = is64 ? readU64(data, base + 40, le) : BigInt(readU32(data, base + 20, le));
+
+      if (pType === 0x6474e551) {
+        hasGnuStack = true;
+        stackExec = (pFlags & 1) !== 0;
+      } else if (pType === 0x6474e552) {
+        hasRelro = true;
+      } else if (pType === 3 && Number(offset) < data.length) {
+        interp = readCstr(data, Number(offset));
+      } else if (pType === 2) {
+        dynPhOff = [Number(offset), Number(filesz)];
+      }
+      phdrs.push({
+        pType: phdrTypeName(pType),
+        offset,
+        vaddr,
+        filesz,
+        memsz,
+        flags: formatPFlags(pFlags),
+      });
+    }
+  }
+
+  const rawSections = [];
+  const minSh = is64 ? 64 : 40;
+  if (eShoff > 0 && eShentsize >= minSh) {
+    for (let i = 0; i < Math.min(eShnum, 128); i += 1) {
+      const base = eShoff + i * eShentsize;
+      if (base + minSh > data.length) break;
+      const shName = readU32(data, base, le);
+      const shType = readU32(data, base + 4, le);
+      const shFlags = is64 ? readU64(data, base + 8, le) : BigInt(readU32(data, base + 8, le));
+      const shAddr = is64 ? readU64(data, base + 16, le) : BigInt(readU32(data, base + 12, le));
+      const shOffset = is64 ? readU64(data, base + 24, le) : BigInt(readU32(data, base + 16, le));
+      const shSize = is64 ? readU64(data, base + 32, le) : BigInt(readU32(data, base + 20, le));
+      const shLink = is64 ? readU32(data, base + 40, le) : readU32(data, base + 24, le);
+      rawSections.push({ shName, shType, shFlags, shAddr, shOffset, shSize, shLink });
+    }
+  }
+
+  const shstrSec = rawSections[eShstrndx];
+  const shstrOff = shstrSec ? Number(shstrSec.shOffset) : 0;
+  const shstrEnd = shstrSec ? Math.min(Number(shstrSec.shOffset + shstrSec.shSize), data.length) : 0;
+  const shstr = shstrOff < shstrEnd ? data.subarray(shstrOff, shstrEnd) : new Uint8Array(0);
+
+  const sections = [];
+  let hasSymtab = false;
+  let cet = false;
+  let textRange = null;
+  const symbols = [];
+
+  for (const rs of rawSections) {
+    const secName = rs.shName < shstr.length ? readCstr(shstr, rs.shName) : '';
+    if (rs.shType === 2) hasSymtab = true;
+    if (secName === '.text' && rs.shSize > 0n && Number(rs.shOffset) < data.length) {
+      textRange = [
+        rs.shAddr,
+        Number(rs.shOffset),
+        Math.min(Number(rs.shOffset + rs.shSize), data.length),
+      ];
+    }
+    if (secName === '.note.gnu.property' && Number(rs.shOffset) < data.length) {
+      const end = Math.min(Number(rs.shOffset + rs.shSize), data.length);
+      const note = data.subarray(Number(rs.shOffset), end);
+      for (let k = 0; k + 3 < note.length; k += 1) {
+        if (note[k] === 0x47 && note[k + 1] === 0x4e && note[k + 2] === 0x55 && note[k + 3] === 0) {
+          cet = true;
+          break;
+        }
+      }
+    }
+    if ((rs.shType === 2 || rs.shType === 11) && symbols.length < 160) {
+      const strSec = rawSections[rs.shLink];
+      if (strSec) {
+        const sOff = Number(strSec.shOffset);
+        const sEnd = Math.min(Number(strSec.shOffset + strSec.shSize), data.length);
+        const strtab = sOff < sEnd ? data.subarray(sOff, sEnd) : new Uint8Array(0);
+        const symEnt = is64 ? 24 : 16;
+        const count = Math.min(Math.floor(Number(rs.shSize) / symEnt), 160 - symbols.length);
+        for (let idx = 1; idx < count; idx += 1) {
+          const sb = Number(rs.shOffset) + idx * symEnt;
+          if (sb + symEnt > data.length) break;
+          const stName = readU32(data, sb, le);
+          const stInfo = is64 ? data[sb + 4] : data[sb + 12];
+          const stValue = is64 ? readU64(data, sb + 8, le) : BigInt(readU32(data, sb + 4, le));
+          const stSize = is64 ? readU64(data, sb + 16, le) : BigInt(readU32(data, sb + 8, le));
+          const symName = readCstr(strtab, stName);
+          if (!symName) continue;
+          const bindMap = { 0: 'LOCAL', 1: 'GLOBAL', 2: 'WEAK' };
+          const typeMap = { 0: 'NOTYPE', 1: 'OBJECT', 2: 'FUNC', 3: 'SECTION', 4: 'FILE' };
+          symbols.push({
+            value: stValue,
+            size: stSize,
+            symType: typeMap[stInfo & 0xf] ?? 'OTHER',
+            bind: bindMap[stInfo >> 4] ?? 'OTHER',
+            name: symName,
+          });
+        }
+      }
+    }
+    sections.push({
+      name: secName || '(null)',
+      sType: shdrTypeName(rs.shType),
+      addr: rs.shAddr,
+      offset: rs.shOffset,
+      size: rs.shSize,
+      flags: formatShFlags(rs.shFlags),
+    });
+  }
+
+  let bindNow = false;
+  let df1Pie = false;
+  if (dynPhOff) {
+    const [dOff, dSz] = dynPhOff;
+    const ent = is64 ? 16 : 8;
+    const limit = Math.min(dOff + dSz, data.length);
+    for (let pos = dOff; pos + ent <= limit; pos += ent) {
+      const tag = is64 ? readU64(data, pos, le) : BigInt(readU32(data, pos, le));
+      const val = is64 ? readU64(data, pos + 8, le) : BigInt(readU32(data, pos + 4, le));
+      if (tag === 0n) break;
+      if (tag === 24n || (tag === 30n && (val & 0x8n) !== 0n) || (tag === 0x6ffffffbn && (val & 0x1n) !== 0n)) {
+        bindNow = true;
+      }
+      if (tag === 0x6ffffffbn && (val & 0x08000000n) !== 0n) {
+        df1Pie = true;
+      }
+    }
+  }
+
+  const canary = symbols.some(s => s.name.includes('__stack_chk_fail') || s.name.includes('__stack_chk_guard'));
+  const relro = !hasRelro ? 'No RELRO' : bindNow ? 'Full RELRO' : 'Partial RELRO';
+  const nx = hasGnuStack ? !stackExec : true;
+  const pie = eTypeNum === 3 || df1Pie;
+  const eType = eTypeNum === 1
+    ? 'REL (Relocatable file / LKM)'
+    : eTypeNum === 2
+      ? 'EXEC (Executable file)'
+      : eTypeNum === 3
+        ? (df1Pie || interp ? 'DYN (PIE Executable)' : 'DYN (Shared object)')
+        : eTypeNum === 4
+          ? 'CORE (Core file)'
+          : `0x${eTypeNum.toString(16)}`;
+
+  const ropGadgets = scanRopGadgets(data, sections, eMachine);
+  const disassText = textRange
+    ? disassembleSection(
+        data.subarray(textRange[1], Math.min(textRange[2], textRange[1] + 384)),
+        textRange[0],
+        eMachine === 0x3e,
+        symbols
+      )
+    : null;
+  const winSym = symbols.find(s => s.name === 'win' || s.name === 'flag' || s.name === 'get_flag');
+
+  return {
+    name: fileName(path),
+    isReal: true,
+    arch: machineName(eMachine),
+    classLabel: is64 ? 'ELF64' : 'ELF32',
+    endianLabel: le ? 'little' : 'big',
+    eType,
+    pie,
+    nx,
+    canary,
+    relro,
+    cet,
+    stripped: !hasSymtab,
+    interp,
+    entry: `0x${eEntry.toString(16)}`,
+    winAddr: winSym ? `0x${winSym.value.toString(16)}` : null,
+    overflowOffset: null,
+    flag: null,
+    challengeKind: null,
+    phdrs,
+    sections,
+    symbols,
+    ropGadgets,
+    disassText,
+  };
+}
+
+function scanRopGadgets(data, sections, eMachine) {
+  if (eMachine !== 0x3e && eMachine !== 0x03) {
+    return ['Escaneo automático de gadgets x86/x86-64 disponible únicamente para arquitecturas x86.'];
+  }
+  const patterns = [
+    [[0x5f, 0xc3], 'pop rdi ; ret'],
+    [[0x5e, 0xc3], 'pop rsi ; ret'],
+    [[0x5a, 0xc3], 'pop rdx ; ret'],
+    [[0x58, 0xc3], 'pop rax ; ret'],
+    [[0x5b, 0xc3], 'pop rbx ; ret'],
+    [[0x5c, 0xc3], 'pop rsp ; ret'],
+    [[0x5d, 0xc3], 'pop rbp ; ret'],
+    [[0x41, 0x5f, 0xc3], 'pop r15 ; ret'],
+    [[0x5e, 0x41, 0x5f, 0xc3], 'pop rsi ; pop r15 ; ret'],
+    [[0x0f, 0x05, 0xc3], 'syscall ; ret'],
+    [[0xc9, 0xc3], 'leave ; ret'],
+    [[0x31, 0xc0, 0xc3], 'xor eax, eax ; ret'],
+    [[0xff, 0xe4], 'jmp rsp'],
+    [[0xff, 0xd0], 'call rax'],
+    [[0xc3], 'ret'],
+  ];
+  const found = [];
+  for (const sec of sections) {
+    if (!sec.flags.includes('X') || sec.size === 0n) continue;
+    const start = Number(sec.offset);
+    const end = Number(sec.offset + sec.size);
+    if (start >= data.length || end > data.length) continue;
+    const bytes = data.subarray(start, end);
+    for (const [pat, label] of patterns) {
+      for (let i = 0; i + pat.length <= bytes.length; i += 1) {
+        let match = true;
+        for (let j = 0; j < pat.length; j += 1) {
+          if (bytes[i + j] !== pat[j]) { match = false; break; }
+        }
+        if (match) {
+          const addr = (sec.addr + BigInt(i)).toString(16).padStart(16, '0');
+          found.push(`0x${addr} : ${label}`);
+          if (found.length >= 30) return found;
+          break;
+        }
+      }
+    }
+  }
+  if (found.length === 0) found.push('No se detectaron gadgets comunes en secciones ejecutables.');
+  return found;
+}
+
+function decodeX64(bytes, i, addr) {
+  const b0 = bytes[i];
+  const b1 = bytes[i + 1];
+  const b2 = bytes[i + 2];
+  const b3 = bytes[i + 3];
+  if (b0 === 0xf3 && b1 === 0x0f && b2 === 0x1e && b3 === 0xfa) return [4, 'endbr64'];
+  if (b0 === 0x48 && b1 === 0x89 && b2 === 0xe5) return [3, 'mov    rbp,rsp'];
+  if (b0 === 0x48 && b1 === 0x83 && b2 === 0xec && i + 3 < bytes.length) return [4, `sub    rsp,0x${b3.toString(16)}`];
+  if (b0 === 0x48 && b1 === 0x83 && b2 === 0xc4 && i + 3 < bytes.length) return [4, `add    rsp,0x${b3.toString(16)}`];
+  if (b0 === 0x31 && b1 === 0xc0) return [2, 'xor    eax,eax'];
+  if (b0 === 0x31 && b1 === 0xed) return [2, 'xor    ebp,ebp'];
+  if (b0 === 0x0f && b1 === 0x05) return [2, 'syscall'];
+  if ((b0 === 0xe8 || b0 === 0xe9) && i + 5 <= bytes.length) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset + i + 1, 4);
+    const rel = BigInt(view.getInt32(0, true));
+    const target = BigInt.asUintN(64, addr + 5n + rel);
+    return [5, `${b0 === 0xe8 ? 'call' : 'jmp '}   0x${target.toString(16)}`];
+  }
+  const regs = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi'];
+  if (b0 >= 0x50 && b0 <= 0x57) return [1, `push   ${regs[b0 - 0x50]}`];
+  if (b0 >= 0x58 && b0 <= 0x5f) return [1, `pop    ${regs[b0 - 0x58]}`];
+  if (b0 === 0x90) return [1, 'nop'];
+  if (b0 === 0xc3) return [1, 'ret'];
+  if (b0 === 0xc9) return [1, 'leave'];
+  if (b0 === 0xcc) return [1, 'int3'];
+  if (b0 === 0xf4) return [1, 'hlt'];
+  return [1, `.byte  0x${b0.toString(16).padStart(2, '0')}`];
+}
+
+function disassembleSection(bytes, baseAddr, isX64, syms) {
+  const out = [`Disassembly of section .text (base 0x${baseAddr.toString(16)}, ${bytes.length} bytes analizados):`];
+  if (!isX64) {
+    out.push(formatXxd(bytes));
+    return out.join('\n');
+  }
+  let i = 0;
+  let lines = 0;
+  while (i < bytes.length && lines < 72) {
+    const addr = baseAddr + BigInt(i);
+    const sym = syms.find(s => s.value === addr && s.name);
+    if (sym) out.push(`\n${addr.toString(16).padStart(16, '0')} <${sym.name}>:`);
+    const [len, mnem] = decodeX64(bytes, i, addr);
+    const slice = bytes.subarray(i, Math.min(i + len, bytes.length));
+    const hexCols = Array.from(slice, b => b.toString(16).padStart(2, '0')).join(' ');
+    out.push(`  ${addr.toString(16)}: ${hexCols.padEnd(22, ' ')} ${mnem}`);
+    i += len;
+    lines += 1;
+  }
+  return out.join('\n');
 }
 
 function formatChecksec(path, p) {
   return [
     `[*] '${path}'`,
-    '    Arch:       amd64-64-little',
+    `    Arch:       ${p.arch} (${p.classLabel}, ${p.endianLabel}-endian)`,
     `    RELRO:      ${p.relro}`,
     `    Stack:      ${p.canary ? 'Canary found' : 'No canary found'}`,
     `    NX:         ${p.nx ? 'NX enabled' : 'NX disabled (RWX stack)'}`,
     `    PIE:        ${p.pie ? 'PIE enabled' : 'No PIE (0x400000)'}`,
     `    IBT/SHSTK:  ${p.cet ? 'CET / Shadow Stack enabled' : 'Disabled'}`,
+    `    Stripped:   ${p.stripped ? 'Yes' : 'No'}`,
   ].join('\n');
 }
 
@@ -199,41 +690,56 @@ function formatReadelf(p, mode) {
   if (mode === 'h') {
     return [
       'ELF Header:',
-      '  Magic:   7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00',
-      '  Class:                             ELF64',
-      "  Data:                              2's complement, little endian",
-      '  Machine:                           Advanced Micro Devices X86-64',
-      `  Type:                              ${p.pie ? 'DYN (Position-Independent Executable)' : 'EXEC (Executable file)'}`,
+      '  Magic:   7f 45 4c 46',
+      `  Class:                             ${p.classLabel}`,
+      `  Data:                              2's complement, ${p.endianLabel} endian`,
+      `  Machine:                           ${p.arch}`,
+      `  Type:                              ${p.eType}`,
       `  Entry point address:               ${p.entry}`,
+      `  Interpreter:                       ${p.interp ?? '(estático / módulo)'}`,
     ].join('\n');
+  }
+  if (mode === 'l') {
+    const lines = [
+      'Program Headers:',
+      '  Type           Offset             VirtAddr           FileSiz            MemSiz             Flg',
+    ];
+    for (const ph of p.phdrs) {
+      lines.push(
+        `  ${ph.pType.padEnd(14, ' ')} 0x${ph.offset.toString(16).padStart(16, '0')} 0x${ph.vaddr.toString(16).padStart(16, '0')} 0x${ph.filesz.toString(16).padStart(16, '0')} 0x${ph.memsz.toString(16).padStart(16, '0')} ${ph.flags}`
+      );
+    }
+    return lines.join('\n');
   }
   if (mode === 'S') {
-    return [
+    const lines = [
       'Section Headers:',
-      '  [Nr] Name              Type             Address           Size',
-      '  [ 1] .interp           PROGBITS         0x0000000000000318  0x00001c',
-      `  [ 2] .text             PROGBITS         ${p.entry}  0x000340`,
-      '  [ 3] .rodata           PROGBITS         0x0000000000402000  0x000120',
-      '  [ 4] .got.plt          PROGBITS         0x0000000000404000  0x000048',
-      '  [ 5] .data             PROGBITS         0x0000000000404050  0x000020',
-      '  [ 6] .bss              NOBITS           0x0000000000404070  0x000080',
-    ].join('\n');
+      '  [Nr] Name                 Type             Address            Offset   Size     Flg',
+    ];
+    p.sections.forEach((sec, i) => {
+      lines.push(
+        `  [${String(i).padStart(2, ' ')}] ${sec.name.padEnd(20, ' ')} ${sec.sType.padEnd(16, ' ')} 0x${sec.addr.toString(16).padStart(16, '0')} 0x${sec.offset.toString(16).padStart(6, '0')} 0x${sec.size.toString(16).padStart(6, '0')} ${sec.flags}`
+      );
+    });
+    return lines.join('\n');
+  }
+  if (p.symbols.length === 0) {
+    return `Symbol table para ${p.name}: sin símbolos visibles (stripped).`;
   }
   const syms = [
-    `Symbol table '.symtab' for ${p.name}:`,
-    '   Num:    Value          Size Type    Bind   Name',
-    `     1: ${p.entry}    48 FUNC    GLOBAL _start`,
-    '     2: 0000000000401136    64 FUNC    GLOBAL vuln',
-    '     3: 0000000000401176    32 FUNC    GLOBAL main',
+    `Symbol table para ${p.name} (${p.symbols.length} entradas):`,
+    '   Num:    Value              Size Type    Bind   Name',
   ];
-  if (p.winAddr) syms.push(`     4: ${p.winAddr.padEnd(16, ' ')}    42 FUNC    GLOBAL win`);
-  if (p.name === 'vault_rev') syms.push('     4: 0000000000001120    58 FUNC    GLOBAL xor_verify');
-  syms.push('     5: 0000000000000000     0 FUNC    GLOBAL gets@GLIBC_2.2.5');
-  syms.push('     6: 0000000000000000     0 FUNC    GLOBAL system@GLIBC_2.2.5');
+  p.symbols.slice(0, 80).forEach((sym, i) => {
+    syms.push(
+      `  ${String(i + 1).padStart(4, ' ')}: ${sym.value.toString(16).padStart(16, '0')} ${String(sym.size).padStart(6, ' ')} ${sym.symType.padEnd(7, ' ')} ${sym.bind.padEnd(6, ' ')} ${sym.name}`
+    );
+  });
   return syms.join('\n');
 }
 
 function formatObjdump(p) {
+  if (p.disassText) return p.disassText;
   if (p.name === 'vault_rev') {
     return [
       'Disassembly of section .text:',
@@ -264,8 +770,62 @@ function formatObjdump(p) {
       '',
       '0000000000001160 <delete_note>:',
       '  1160: f3 0f 1e fa           endbr64',
-      '  1164: e8 c7 fe ff ff        call   free@plt  ; pointer not nulled (UAF)',
+      '  1164: e8 c7 fe ff ff        call   free@plt  ; puntero no anulado (UAF tcache)',
       '  1169: c3                    ret',
+    ].join('\n');
+  }
+  if (p.name === 'rop_gate') {
+    return [
+      'Disassembly of section .text:',
+      '',
+      '0000000000401090 <system@plt>:',
+      '  401090: ff 25 72 2f 00 00     jmp    QWORD PTR [rip+0x2f72]',
+      '',
+      '0000000000401136 <vuln>:',
+      '  401136: 55                    push   rbp',
+      '  401137: 48 89 e5              mov    rbp,rsp',
+      '  40113a: 48 83 ec 20           sub    rsp,0x20        ; buffer 32 bytes + saved RBP (8) = offset 40',
+      '  40113e: 48 8d 45 e0           lea    rax,[rbp-0x20]',
+      '  401142: 48 89 c7              mov    rdi,rax',
+      '  401145: ba 00 02 00 00        mov    edx,0x200       ; lee 512 bytes sobre buffer de 32 (NX activo)',
+      '  40114a: e8 c1 fe ff ff        call   read@plt',
+      '  40114f: c9                    leave',
+      '  401150: c3                    ret',
+      '',
+      '000000000040123b <gadget_pop_rdi>:',
+      '  40123b: 5f                    pop    rdi',
+      '  40123c: c3                    ret',
+      '',
+      '; .rodata 0x402040 -> "/bin/sh"',
+    ].join('\n');
+  }
+  if (p.name === 'fmt_vault') {
+    return [
+      'Disassembly of section .text:',
+      '',
+      '0000000000001150 <audit_log>:',
+      '  1150: f3 0f 1e fa           endbr64',
+      '  1154: 55                    push   rbp',
+      '  1155: 48 89 e5              mov    rbp,rsp',
+      '  1158: 48 89 fe              mov    rsi,rdi',
+      '  115b: 48 89 f7              mov    rdi,rsi         ; formato controlado por usuario',
+      '  115e: 31 c0                 xor    eax,eax',
+      '  1160: e8 9b fe ff ff        call   printf@plt      ; <-- format string (leak %11$p / write %n)',
+      '  1165: 5d                    pop    rbp',
+      '  1166: c3                    ret',
+    ].join('\n');
+  }
+  if (p.name === 'kvuln.ko') {
+    return [
+      'Disassembly of section .text (Kernel Module Ring-0):',
+      '',
+      'ffffffffc0001080 <kvuln_ioctl>:',
+      '  1080: 48 89 f8              mov    rax,rdi',
+      '  1083: 81 fe 37 13 00 00     cmp    esi,0x1337      ; ioctl cmd == 0x1337',
+      '  1089: 75 18                 jne    10a3 <kvuln_ioctl+0x23>',
+      '  108b: 48 8b 7a 08           mov    rdi,QWORD PTR [rdx+0x8]',
+      '  108f: ff d2                 call   rdx             ; <-- ejecución sin SMEP en Ring-0',
+      '  1091: c3                    ret',
     ].join('\n');
   }
   const winBlock = p.winAddr
@@ -304,17 +864,23 @@ function formatObjdump(p) {
 }
 
 function formatRopGadgets(p) {
-  const base = p.pie ? '0x000000000000' : '0x000000000040';
-  return [
-    `Gadgets encontrados en ${p.name}:`,
-    `${base}1016 : ret`,
-    `${base}114a : leave ; ret`,
-    `${base}123b : pop rdi ; ret`,
-    `${base}1239 : pop rsi ; pop r15 ; ret`,
-    `${base}1241 : pop rbp ; ret`,
-    `${base}1280 : xor eax, eax ; ret`,
-    `${base}1294 : syscall ; ret`,
-  ].join('\n');
+  return [`Gadgets en ${p.name}:`, ...p.ropGadgets].join('\n');
+}
+
+function formatFileInfo(path, data) {
+  const bytes = data instanceof Uint8Array ? data : utf8Enc.encode(String(data ?? ''));
+  const p = parseElfProfile(path, bytes);
+  if (p) {
+    const interp = p.interp ? `, interpreter ${p.interp}` : '';
+    return `${path}: ${p.classLabel} ${p.endianLabel} executable/object, ${p.arch}, ${p.eType}${interp}, ${p.stripped ? 'stripped' : 'not stripped'}`;
+  }
+  const text = utf8Dec.decode(bytes);
+  if (text.startsWith('#!')) return `${path}: script ejecutable (${text.split(/\r?\n/)[0] ?? '#!'})`;
+  if (path.endsWith('.c')) return `${path}: C source, ASCII text`;
+  if (path.endsWith('.rs')) return `${path}: Rust source, UTF-8 text`;
+  if (path.endsWith('.py')) return `${path}: Python script, UTF-8 text`;
+  if (bytes.length === 0) return `${path}: empty`;
+  return `${path}: UTF-8 / ASCII text (${bytes.length} bytes)`;
 }
 
 function generateCyclic(len) {
@@ -358,12 +924,12 @@ function findCyclicOffset(needle) {
   return pos === -1 ? null : pos;
 }
 
-function formatXxd(text) {
-  const data = utf8Enc.encode(text);
+function formatXxd(input) {
+  const data = input instanceof Uint8Array ? input : utf8Enc.encode(String(input ?? ''));
   const lines = [];
   const limit = Math.min(data.length, 1024);
   for (let offset = 0; offset < limit; offset += 16) {
-    const chunk = data.slice(offset, Math.min(offset + 16, limit));
+    const chunk = data.subarray(offset, Math.min(offset + 16, limit));
     let hexPart = '';
     let asciiPart = '';
     for (let j = 0; j < chunk.length; j += 1) {
@@ -378,8 +944,8 @@ function formatXxd(text) {
   return lines.join('\n');
 }
 
-function formatStrings(text, minLen) {
-  const data = utf8Enc.encode(text);
+function formatStrings(input, minLen) {
+  const data = input instanceof Uint8Array ? input : utf8Enc.encode(String(input ?? ''));
   const out = [];
   let cur = '';
   for (const b of data) {
@@ -721,7 +1287,7 @@ class ShellError extends Error {
 function createInitialNodes() {
   const dirs = [
     '/', '/bin', '/dev', '/docs', '/etc', '/home', '/home/guest',
-    '/home/guest/proyectos', '/opt', '/opt/ctf', '/proc', '/tmp', '/var', '/var/log',
+    '/home/guest/proyectos', '/opt', '/opt/ctf', '/opt/kernel', '/proc', '/tmp', '/var', '/var/log',
   ];
   const map = new Map();
   for (const d of dirs) {
@@ -733,7 +1299,13 @@ function createInitialNodes() {
     });
   }
   map.set('/flag.txt', { type: 'file', content: 'FLAG{nocnoc_noc}', mode: 0o644, owner: 'root', modifiedTick: 1 });
-  map.set('/readme.txt', { type: 'file', content: 'welcome :3', mode: 0o644, owner: 'root', modifiedTick: 1 });
+  map.set('/readme.txt', {
+    type: 'file',
+    content: 'WasmOS 2.6 LTS — Estación de análisis binario, kernel y explotación CTF.\nDocumentación en /docs/guia.txt y objetivos en /opt/ctf/ y /opt/kernel/.',
+    mode: 0o644,
+    owner: 'root',
+    modifiedTick: 1,
+  });
   map.set('/etc/hostname', { type: 'file', content: 'wasm-vm', mode: 0o644, owner: 'root', modifiedTick: 1 });
   map.set('/etc/os-release', {
     type: 'file',
@@ -751,14 +1323,14 @@ function createInitialNodes() {
   });
   map.set('/etc/hosts', {
     type: 'file',
-    content: '127.0.0.1   localhost wasm-vm\n10.0.2.2    gateway.qemu\n10.0.2.15   eth0.local\n',
+    content: '127.0.0.1   localhost wasm-vm\n10.0.2.2    gateway.qemu\n10.0.2.15   eth0.local\n10.0.2.20   dc-node01.ctf\n10.0.2.30   kern-box02.ctf\n10.0.2.40   heap-srv03.ctf\n',
     mode: 0o644,
     owner: 'root',
     modifiedTick: 1,
   });
   map.set('/etc/motd', {
     type: 'file',
-    content: 'WasmOS 2.6 LTS (QEMU-WASM) · Kernel 6.12-ebpf · Reversing & PWN Lab\nComandos pro: checksec, readelf, objdump, ropgadget, cyclic, gdb, pwn, strace, ebpf, sysctl, cc, rustc, git',
+    content: 'WasmOS 2.6 LTS (QEMU-WASM Q35) · Linux 6.12.0-wasm64-ebpf\nSubsistemas activos: ELF64/Reversing, Kernel/eBPF, LKM (/opt/kernel), Red CTF (10.0.2.0/24), Compilación.',
     mode: 0o644,
     owner: 'root',
     modifiedTick: 1,
@@ -766,7 +1338,7 @@ function createInitialNodes() {
   map.set('/docs/guia.txt', {
     type: 'file',
     content:
-      'Guía avanzada WasmOS\n1. Reversing & PWN: checksec, readelf -s, objdump -d, strings, xxd, ropgadget, cyclic, gdb, pwn\n2. Kernel & Tracing: dmesg, strace <cmd>, ebpf list|stat, sysctl -a, seccomp, lsm\n3. Desarrollo: cc vuln.c -fno-stack-protector -no-pie -o app, rustc main.rs, python3 -c "...", git init\n4. Sistema & Red: ps, kill, systemctl, ss, ping, curl, pkg, sh script.sh, nano archivo',
+      "Manual operativo WasmOS\n1. Análisis binario ELF: file, checksec, readelf [-h|-l|-S|-s], objdump -d, strings, xxd, ropgadget, cyclic, gdb, pwn\n2. Subida y evaluación de ELF reales: usa el botón 'Subir' del explorador o 'Subir ELF' en Reversing / PWN\n3. Kernel, LKM y trazado: dmesg, lsmod, insmod, rmmod, modinfo, capsh, strace, ebpf, sysctl, seccomp, lsm, cat /proc/kallsyms\n4. Red y nodos CTF: machines, nmap 10.0.2.0/24, nc <ip> <puerto> [payload], ssh <user>@<host>, ss, ping, curl\n5. Compilación y control: cc, rustc, python3, git, sh, nano",
     mode: 0o644,
     owner: 'root',
     modifiedTick: 1,
@@ -774,7 +1346,7 @@ function createInitialNodes() {
   map.set('/home/guest/notas.txt', {
     type: 'file',
     content:
-      'Retos en /opt/ctf:\n- /opt/ctf/vuln_stack: Stack overflow clásico (offset 72 -> win @ 0x00401196). Prueba:\n  pwn /opt/ctf/vuln_stack A*72+0x00401196\n- /opt/ctf/heap_notes: Binario endurecido (PIE + Full RELRO + Canary + CET).\n- /opt/ctf/vault_rev: Crackme reversing (revisa strings y objdump -d).',
+      'Objetivos locales (/opt/ctf y /opt/kernel):\n- /opt/ctf/vuln_stack : Stack overflow x86-64 (offset 72 -> 0x00401196)\n- /opt/ctf/rop_gate   : Bypass NX mediante ROP chain (offset 40 -> pop rdi 0x40123b -> "/bin/sh" 0x402040 -> system 0x401090)\n- /opt/ctf/fmt_vault  : Format string (%11$p leak, %72c%11$n overwrite)\n- /opt/ctf/heap_notes : UAF / tcache poisoning glibc 2.40 (PIE + Full RELRO + Canary + CET)\n- /opt/ctf/vault_rev  : Verificación XOR 0x5a\n- /opt/kernel/kvuln.ko: Módulo de kernel LKM (sudo insmod /opt/kernel/kvuln.ko; sysctl kernel.kptr_restrict=0; cat /proc/kallsyms)',
     mode: 0o644,
     owner: 'guest',
     modifiedTick: 1,
@@ -795,14 +1367,14 @@ function createInitialNodes() {
   });
   map.set('/home/guest/proyectos/main.rs', {
     type: 'file',
-    content: 'fn main() {\n    println!("Compilado con rustc en WasmOS 2.6!");\n}\n',
+    content: 'fn main() {\n    println!("Compilado con rustc en WasmOS 2.6");\n}\n',
     mode: 0o644,
     owner: 'guest',
     modifiedTick: 1,
   });
   map.set('/home/guest/proyectos/exploit.py', {
     type: 'file',
-    content: "# Exploit Pwntools para /opt/ctf/vuln_stack\nprint('A'*72 + p64(0x00401196))\n",
+    content: "# Payload Pwntools para /opt/ctf/vuln_stack\nprint('A'*72 + p64(0x00401196))\n",
     mode: 0o644,
     owner: 'guest',
     modifiedTick: 1,
@@ -810,22 +1382,51 @@ function createInitialNodes() {
 
   map.set('/opt/ctf/vuln_stack', {
     type: 'file',
-    content: '\x7fELF\x02\x01\x01\x00[ELF64-x86_64|PIE=0|NX=0|CANARY=0|RELRO=Partial|ENTRY=0x401050|WIN=0x00401196|BUF=72]gets\0puts\0system\0/bin/sh\0FLAG{stack_smashed_like_a_pro}\0',
+    content: '\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=stack|PIE=0|NX=0|CANARY=0|RELRO=Partial|ENTRY=0x401050|WIN=0x00401196|BUF=72]gets\0puts\0system\0/bin/sh\0FLAG{stack_smashed_like_a_pro}\0',
+    mode: 0o755,
+    owner: 'root',
+    modifiedTick: 1,
+  });
+  map.set('/opt/ctf/rop_gate', {
+    type: 'file',
+    content: '\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=rop|PIE=0|NX=1|CANARY=0|RELRO=Partial|ENTRY=0x401050|BUF=40]read\0system\0/bin/sh\0FLAG{rop_chain_nx_bypass_defcon}\0',
+    mode: 0o755,
+    owner: 'root',
+    modifiedTick: 1,
+  });
+  map.set('/opt/ctf/fmt_vault', {
+    type: 'file',
+    content: '\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=fmt|PIE=1|NX=1|CANARY=1|RELRO=Partial|ENTRY=0x1150]printf\0exit\0audit_log\0FLAG{fmt_string_arbitrary_write}\0',
     mode: 0o755,
     owner: 'root',
     modifiedTick: 1,
   });
   map.set('/opt/ctf/heap_notes', {
     type: 'file',
-    content: '\x7fELF\x02\x01\x01\x00[ELF64-x86_64|PIE=1|NX=1|CANARY=1|RELRO=Full|CET=1|ENTRY=0x1140|HEAP=glibc-2.40-tcache]malloc\0free\0read\0tcache_entry_corrupted\0',
+    content: '\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=heap|PIE=1|NX=1|CANARY=1|RELRO=Full|CET=1|ENTRY=0x1140|HEAP=glibc-2.40-tcache]malloc\0free\0read\0tcache_entry_corrupted\0FLAG{glibc_tcache_uaf_mastered}\0',
     mode: 0o755,
     owner: 'root',
     modifiedTick: 1,
   });
   map.set('/opt/ctf/vault_rev', {
     type: 'file',
-    content: '\x7fELF\x02\x01\x01\x00[ELF64-x86_64|PIE=1|NX=1|CANARY=1|RELRO=Full|ENTRY=0x10a0|KEY=0x5a]xor_verify\0Access Denied\0FLAG{rev_xor_0x5a_master}\0',
+    content: '\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=rev|PIE=1|NX=1|CANARY=1|RELRO=Full|ENTRY=0x10a0|KEY=0x5a]xor_verify\0Access Denied\0FLAG{rev_xor_0x5a_master}\0',
     mode: 0o755,
+    owner: 'root',
+    modifiedTick: 1,
+  });
+
+  map.set('/opt/kernel/kvuln.ko', {
+    type: 'file',
+    content: '\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=kernel|PIE=1|NX=1|CANARY=0|RELRO=Partial|ENTRY=0xffffffffc0001080]kvuln_ioctl\0commit_creds\0prepare_kernel_cred\0FLAG{ring0_kernel_lpe_defcon}\0',
+    mode: 0o644,
+    owner: 'root',
+    modifiedTick: 1,
+  });
+  map.set('/opt/kernel/ebpf_guard.ko', {
+    type: 'file',
+    content: '\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=kmod_safe|PIE=1|NX=1|CANARY=1|RELRO=Full|CET=1|ENTRY=0xffffffffc0004000]ebpf_lsm_hook\0verifier_check\0',
+    mode: 0o644,
     owner: 'root',
     modifiedTick: 1,
   });
@@ -859,9 +1460,13 @@ function manPage(cmd) {
     ls: 'NOMBRE\n  ls - lista el contenido de directorios\n\nSINOPSIS\n  ls [-a] [-l] [ruta...]\n\nOPCIONES\n  -a  Incluye entradas ocultas (. y ..)\n  -l  Formato largo con permisos, propietario y tamaño',
     cd: "NOMBRE\n  cd - cambia el directorio de trabajo\n\nSINOPSIS\n  cd [directorio]\n\nDETALLES\n  Sin argumentos vuelve a $HOME (~). Con '-' regresa al directorio anterior ($OLDPWD).",
     nano: 'NOMBRE\n  nano - editor de texto integrado en la consola\n\nSINOPSIS\n  nano <archivo>\n\nDETALLES\n  Abre el archivo en el editor de texto para modificarlo y guardarlo directamente en el VFS.',
-    checksec: 'NOMBRE\n  checksec - inspecciona protecciones binarias ELF64\n\nSINOPSIS\n  checksec /opt/ctf/vuln_stack',
-    pwn: 'NOMBRE\n  pwn - ejecuta un binario vulnerable contra un payload\n\nSINOPSIS\n  pwn <binario> <payload>\n\nEJEMPLO\n  pwn /opt/ctf/vuln_stack A*72+0x00401196',
-    gdb: 'NOMBRE\n  gdb - depurador pwndbg simulado\n\nSINOPSIS\n  gdb <binario> [vmmap|regs|stack|disass]',
+    file: 'NOMBRE\n  file - identifica formato ELF32/ELF64, arquitectura y scripts',
+    checksec: 'NOMBRE\n  checksec - inspecciona protecciones binarias ELF32/ELF64\n\nSINOPSIS\n  checksec /opt/ctf/vuln_stack',
+    readelf: 'NOMBRE\n  readelf - inspecciona cabeceras (-h), segmentos (-l), secciones (-S) y símbolos (-s)',
+    pwn: 'NOMBRE\n  pwn - ejecuta un binario de laboratorio con una entrada controlada\n\nSINOPSIS\n  pwn <binario> <entrada>\n\nEJEMPLO\n  pwn /opt/ctf/vuln_stack A*72+0x00401196',
+    gdb: 'NOMBRE\n  gdb - depurador binario integrado\n\nSINOPSIS\n  gdb <binario> [vmmap|regs|stack|heap|disass]',
+    insmod: 'NOMBRE\n  insmod - carga un módulo de kernel (.ko) con privilegios root\n\nEJEMPLO\n  sudo insmod /opt/kernel/kvuln.ko',
+    machines: 'NOMBRE\n  machines - lista los nodos de laboratorio en 10.0.2.0/24',
     ebpf: 'NOMBRE\n  ebpf - controla sondas eBPF del kernel\n\nSINOPSIS\n  ebpf <list|stat|attach|detach> [programa]',
     sysctl: 'NOMBRE\n  sysctl - ajusta parámetros del kernel en caliente\n\nEJEMPLO\n  sysctl kernel.randomize_va_space=0',
     service: 'NOMBRE\n  service / systemctl - administra demonios de WasmOS\n\nSINOPSIS\n  service <sshd|nginx|postgresql|dockerd|cron> <start|stop|restart|status>',
@@ -921,6 +1526,11 @@ export class Session {
     { id: 2, hook: 'tp/syscalls/sys_enter_openat', name: 'audit_open', attached: true, hits: 32 },
     { id: 3, hook: 'xdp/eth0', name: 'xdp_drop_bogons', attached: true, hits: 8 },
   ];
+  #modules = [
+    { name: 'kvm_wasm', size: 98304, usedBy: 1, path: '(built-in)', description: 'Hipervisor virtual QEMU-WASM Q35' },
+    { name: 'ebpf_trace', size: 49152, usedBy: 3, path: '(built-in)', description: 'Subsistema de trazado eBPF kprobe/xdp' },
+    { name: 'landlock_lsm', size: 32768, usedBy: 1, path: '(built-in)', description: 'Módulo de aislamiento Landlock LSM v5' },
+  ];
   #dmesg = initialBootLog();
   #packages = new Set(['coreutils', 'wasm-sh', 'openssh', 'nano', 'curl', 'gdb', 'rustc']);
   #snapshots = new Map();
@@ -935,7 +1545,7 @@ export class Session {
   entry_count() { return Math.max(0, this.#nodes.size - 1); }
   file_count() {
     let files = 0;
-    for (const [p, n] of this.#nodes) if (p !== '/' && n.type === 'file') files += 1;
+    for (const [p, n] of this.#nodes) if (p !== '/' && n.type !== 'dir') files += 1;
     return files;
   }
   dir_count() {
@@ -945,7 +1555,7 @@ export class Session {
   }
   total_bytes() {
     let total = 0;
-    for (const [p, n] of this.#nodes) if (p !== '/' && n.type === 'file') total += utf8Len(n.content);
+    for (const [p, n] of this.#nodes) if (p !== '/' && n.type !== 'dir') total += nodeByteLen(n);
     return total;
   }
   last_exit_code() { return this.#lastExitCode; }
@@ -1026,12 +1636,24 @@ export class Session {
     if (existing?.type === 'dir') throw new ShellError(1, `Es un directorio: ${path}`);
     if (!existing) this.#requireDir(parentOf(path));
     const tick = this.#nextTick();
-    if (existing) {
+    if (existing && existing.type === 'file') {
       existing.content = append ? existing.content + content : content;
       existing.modifiedTick = tick;
-    } else {
+    } else if (existing && !append) {
+      this.#nodes.set(path, { type: 'file', content, mode: existing.mode ?? 0o644, owner, modifiedTick: tick });
+    } else if (!existing) {
       this.#nodes.set(path, { type: 'file', content, mode: 0o644, owner, modifiedTick: tick });
     }
+  }
+
+  #writeBinary(path, bytes, owner = this.current_user()) {
+    const existing = this.#nodes.get(path);
+    if (existing?.type === 'dir') throw new ShellError(1, `Es un directorio: ${path}`);
+    if (!existing) this.#requireDir(parentOf(path));
+    const tick = this.#nextTick();
+    const u8 = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes);
+    const mode = isElfBytes(u8) ? 0o755 : 0o644;
+    this.#nodes.set(path, { type: 'binary', bytes: u8, mode, owner, modifiedTick: tick });
   }
 
   #readVirtualProc(path) {
@@ -1049,6 +1671,29 @@ export class Session {
     }
     if (path === '/proc/uptime') {
       return `${(this.#tick * 1.4).toFixed(2)} ${(this.#tick * 1.1).toFixed(2)}\n`;
+    }
+    if (path === '/proc/modules') {
+      return this.#modules.map(m => `${m.name} ${m.size} ${m.usedBy} - Live 0xffffffffc0000000`).join('\n');
+    }
+    if (path === '/proc/kallsyms') {
+      const exposed = this.current_user() === 'root' || this.#sysctl.get('kernel.kptr_restrict') === '0';
+      const addr = real => (exposed ? real : '0000000000000000');
+      const lines = [
+        `${addr('ffffffff81000000')} T _text`,
+        `${addr('ffffffff81800280')} T sys_call_table`,
+        `${addr('ffffffff81094510')} T commit_creds`,
+        `${addr('ffffffff81094200')} T prepare_kernel_cred`,
+        `${addr('ffffffff811b2040')} T bpf_prog_run`,
+      ];
+      if (this.#modules.some(m => m.name === 'kvuln')) lines.push(`${addr('ffffffffc0001080')} t kvuln_ioctl\t[kvuln]`);
+      if (this.#modules.some(m => m.name === 'ebpf_guard')) lines.push(`${addr('ffffffffc0004000')} t ebpf_lsm_hook\t[ebpf_guard]`);
+      return lines.join('\n');
+    }
+    if (path === '/proc/slabinfo') {
+      return 'slabinfo - version: 2.1\n# name            <active_objs> <num_objs> <objsize>\nkmalloc-64            320    384     64\nkmalloc-128           192    256    128\ncred_jar              144    192    192\ntask_struct            24     32   4096\n';
+    }
+    if (path === '/proc/cmdline') {
+      return 'BOOT_IMAGE=/vmlinuz-6.12.0-wasm64 root=/dev/virtio0 rw quiet kaslr pti=on\n';
     }
     return null;
   }
@@ -1204,6 +1849,36 @@ export class Session {
     return '';
   }
 
+  #readRawInputOrFiles(paths, stdin) {
+    if (paths.length === 0) return utf8Enc.encode(stdin ?? '');
+    const parts = [];
+    for (const raw of paths) {
+      for (const probe of this.#ebpfProbes) {
+        if (probe.attached && probe.name === 'audit_open') probe.hits += 1;
+      }
+      const path = this.#resolve(raw);
+      const proc = this.#readVirtualProc(path);
+      if (proc !== null) {
+        parts.push(utf8Enc.encode(proc));
+        continue;
+      }
+      const node = this.#nodes.get(path);
+      if (!node) throw new ShellError(1, `No existe el archivo: ${path}`);
+      if (node.type === 'dir') throw new ShellError(1, `Es un directorio: ${path}`);
+      parts.push(nodeBytes(node));
+    }
+    if (parts.length === 1) return parts[0];
+    let total = 0;
+    for (const p of parts) total += p.length;
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const p of parts) {
+      merged.set(p, offset);
+      offset += p.length;
+    }
+    return merged;
+  }
+
   #readInputOrFiles(paths, stdin) {
     if (paths.length === 0) return stdin ?? '';
     const chunks = [];
@@ -1220,7 +1895,7 @@ export class Session {
       const node = this.#nodes.get(path);
       if (!node) throw new ShellError(1, `No existe el archivo: ${path}`);
       if (node.type === 'dir') throw new ShellError(1, `Es un directorio: ${path}`);
-      chunks.push(node.content);
+      chunks.push(node.type === 'binary' ? utf8Dec.decode(node.bytes) : node.content);
     }
     return chunks.join('\n');
   }
@@ -1232,10 +1907,13 @@ export class Session {
     if (name.startsWith('./') || name.startsWith('/')) {
       const scriptPath = this.#resolve(name);
       const node = this.#nodes.get(scriptPath);
-      if (node && node.type === 'file') {
+      if (node && node.type !== 'dir') {
         if ((node.mode & 0o111) !== 0) {
-          if (node.content.startsWith('\x7fELF')) {
-            return `[WasmOS ELF Loader] Ejecutando ${scriptPath}... (usa 'pwn ${scriptPath} <payload>' o 'gdb ${scriptPath}')`;
+          if (isElfBytes(nodeBytes(node))) {
+            return `[WasmOS ELF Loader] Binario ELF: ${scriptPath} (usa 'checksec ...', 'readelf -h ...', 'gdb ...' o 'pwn ... <entrada>')`;
+          }
+          if (node.type === 'binary') {
+            throw new ShellError(126, `Formato binario no ejecutable directamente: ${scriptPath}`);
           }
           return this.#runScript(scriptPath);
         }
@@ -1332,6 +2010,7 @@ export class Session {
       case 'tr': return this.#cmdTr(args, stdin);
       case 'base64': return this.#cmdBase64(args, stdin);
       case 'cksum': return this.#cmdCksum(args, stdin);
+      case 'file': return this.#cmdFile(args);
       case 'checksec': return this.#cmdChecksec(args);
       case 'readelf': return this.#cmdReadelf(args);
       case 'objdump': return this.#cmdObjdump(args);
@@ -1346,6 +2025,11 @@ export class Session {
       case 'strace': return this.#cmdStrace(args);
       case 'ebpf': return this.#cmdEbpf(args);
       case 'sysctl': return this.#cmdSysctl(args);
+      case 'lsmod': return this.#cmdLsmod();
+      case 'modinfo': return this.#cmdModinfo(args);
+      case 'insmod': return this.#cmdInsmod(args);
+      case 'rmmod': return this.#cmdRmmod(args);
+      case 'capsh': return this.#cmdCapsh();
       case 'seccomp':
         return 'Seccomp-BPF: SECCOMP_MODE_FILTER (activo)\nSyscalls permitidas: read, write, openat, close, mmap, execve, exit_group\nSyscalls bloqueadas: ptrace_raw, kexec_load, init_module';
       case 'lsm':
@@ -1370,6 +2054,11 @@ export class Session {
       case 'ss':
       case 'netstat': return this.#cmdSs();
       case 'ping': return this.#cmdPing(args);
+      case 'machines':
+      case 'lab': return this.#cmdMachines();
+      case 'nmap': return this.#cmdNmap(args);
+      case 'nc': return this.#cmdNc(args);
+      case 'ssh': return this.#cmdSsh(args);
       case 'curl': return this.#cmdCurl(args);
       case 'pkg': return this.#cmdPkg(args);
       case 'id':
@@ -1488,9 +2177,30 @@ export class Session {
     const node = this.#nodes.get(path);
     if (!node) throw new ShellError(1, `No existe el binario: ${path}`);
     if (node.type === 'dir') throw new ShellError(1, `Es un directorio: ${path}`);
-    const profile = parseElfProfile(path, node.content);
-    if (!profile) throw new ShellError(1, `No es un binario ELF64 válido: ${path}`);
+    const profile = parseElfProfile(path, nodeBytes(node));
+    if (!profile) throw new ShellError(1, `No es un binario ELF válido: ${path}`);
     return { path, profile };
+  }
+
+  #cmdFile(args) {
+    if (args.length === 0) throw new ShellError(2, 'Uso: file <ruta...>');
+    const lines = [];
+    for (const raw of args) {
+      const path = this.#resolve(raw);
+      const proc = this.#readVirtualProc(path);
+      if (proc !== null) {
+        lines.push(`${path}: virtual /proc data (${utf8Len(proc)} bytes)`);
+        continue;
+      }
+      const node = this.#nodes.get(path);
+      if (!node) throw new ShellError(1, `No existe: ${path}`);
+      if (node.type === 'dir') {
+        lines.push(`${path}: directory`);
+      } else {
+        lines.push(formatFileInfo(path, nodeBytes(node)));
+      }
+    }
+    return lines.join('\n');
   }
 
   #cmdChecksec(args) {
@@ -1504,13 +2214,18 @@ export class Session {
     let target = null;
     for (const arg of args) {
       if (arg === '-h') mode = 'h';
+      else if (arg === '-l') mode = 'l';
       else if (arg === '-S') mode = 'S';
       else if (arg === '-s') mode = 's';
+      else if (arg === '-a') mode = 'a';
       else if (arg.startsWith('-')) throw new ShellError(2, `Opción inválida en readelf: ${arg}`);
       else target = arg;
     }
-    if (!target) throw new ShellError(2, 'Uso: readelf [-h|-S|-s] <binario>');
+    if (!target) throw new ShellError(2, 'Uso: readelf [-h|-l|-S|-s|-a] <binario>');
     const { profile } = this.#loadElf(target);
+    if (mode === 'a') {
+      return ['h', 'l', 'S', 's'].map(m => formatReadelf(profile, m)).join('\n\n');
+    }
     return formatReadelf(profile, mode);
   }
 
@@ -1536,14 +2251,14 @@ export class Session {
         files.push(args[i]);
       }
     }
-    const text = this.#readInputOrFiles(files, stdin);
-    return formatStrings(text, minLen);
+    const bytes = this.#readRawInputOrFiles(files, stdin);
+    return formatStrings(bytes, minLen);
   }
 
   #cmdXxd(args, stdin) {
     const files = args.filter(a => !a.startsWith('-'));
-    const text = this.#readInputOrFiles(files, stdin);
-    return formatXxd(text);
+    const bytes = this.#readRawInputOrFiles(files, stdin);
+    return formatXxd(bytes);
   }
 
   #cmdRopgadget(args) {
@@ -1567,9 +2282,9 @@ export class Session {
   }
 
   #cmdGdb(args) {
-    const subs = new Set(['vmmap', 'regs', 'stack', 'disass']);
+    const subs = new Set(['vmmap', 'regs', 'stack', 'heap', 'disass']);
     const raw = args.find(a => !a.startsWith('-') && !subs.has(a));
-    if (!raw) throw new ShellError(2, 'Uso: gdb <binario> [vmmap|regs|stack|disass]');
+    if (!raw) throw new ShellError(2, 'Uso: gdb <binario> [vmmap|regs|stack|heap|disass]');
     const { path, profile } = this.#loadElf(raw);
     const sub = args.find(a => subs.has(a)) ?? 'regs';
     const aslr = this.#aslrEnabled();
@@ -1591,6 +2306,9 @@ export class Session {
     if (sub === 'stack') {
       return "00:0000│ rsp  0x7fffffffe100 ◂— 'aaaaaaaabaaaaaaacaaaaaaadaaaaaaa'\n01:0008│      0x7fffffffe108 ◂— 0x00007fffffffe210\n08:0040│ rbp  0x7fffffffe140 ◂— 0x00007fffffffe160\n09:0048│      0x7fffffffe148 —▸ 0x000000000040117f (main+9) ◂— mov eax, 0";
     }
+    if (sub === 'heap') {
+      return 'Arena: main_arena @ 0x7ffff7f1ac80 (glibc 2.40 safe-linking)\nTop chunk: 0x000000605290 [size: 0x1fd70]\ntcachebins [0x50]: 0x605010 -> 0x605060 (count=2)\nfastbins   [0x20]: vacío\nunsorted   [all]:  vacío';
+    }
     if (sub === 'disass') return formatObjdump(profile);
     return [
       `pwndbg> target: ${path} (ASLR: ${aslr ? 'ON' : 'OFF'})`,
@@ -1609,17 +2327,83 @@ export class Session {
 
   #cmdPwn(args) {
     if (args.length < 2) {
-      throw new ShellError(2, 'Uso: pwn <binario> <payload> (ej. pwn /opt/ctf/vuln_stack A*72+0x00401196)');
+      throw new ShellError(2, 'Uso: pwn <binario> <entrada> (ej. pwn /opt/ctf/vuln_stack A*72+0x00401196)');
     }
     const { path, profile } = this.#loadElf(args[0]);
-    const payloadSpec = args.slice(1).join('');
-    const { totalLen, lastAddr } = parsePwnPayload(payloadSpec);
+    const inputSpec = args.slice(1).join('');
+
+    if (profile.isReal) {
+      return [
+        `[*] Inspección de ejecución simulada sobre ELF real '${path}':`,
+        `    Arquitectura: ${profile.arch} (${profile.classLabel}, ${profile.endianLabel})`,
+        `    Punto de entrada: ${profile.entry}`,
+        `    Mitigaciones: RELRO=${profile.relro} | Canary=${profile.canary} | NX=${profile.nx} | PIE=${profile.pie}`,
+        '    Nota: los binarios ELF subidos se evalúan estáticamente mediante checksec, readelf, objdump y ropgadget.',
+      ].join('\n');
+    }
+
+    const kind = profile.challengeKind ?? '';
+    if (kind === 'rop') {
+      const { totalLen } = parsePwnPayload(inputSpec);
+      const hasChain =
+        inputSpec.includes('0x40123b') &&
+        inputSpec.includes('0x402040') &&
+        inputSpec.includes('0x401090');
+      if (totalLen >= 40 && hasChain) {
+        this.#logKernel(`ctf-lab: ${path} ROP chain verified`);
+        const flag = profile.flag ?? 'FLAG{rop_chain_nx_bypass_defcon}';
+        return [
+          `[*] Ejecutando ${path} (NX habilitado)...`,
+          '[+] Offset de pila alcanzado en 40 bytes.',
+          '[+] Cadena ROP verificada: pop rdi (0x40123b) -> "/bin/sh" (0x402040) -> system@plt (0x401090).',
+          flag,
+        ].join('\n');
+      }
+      throw new ShellError(
+        139,
+        `SIGSEGV en ${path}: con NX activo debes construir la cadena ROP completa (offset 40 -> 0x40123b -> 0x402040 -> 0x401090).`
+      );
+    }
+
+    if (kind === 'fmt') {
+      if (inputSpec.includes('%n') || inputSpec.includes('$n') || inputSpec.toLowerCase().includes('overwrite')) {
+        this.#logKernel(`ctf-lab: ${path} format string verification passed`);
+        const flag = profile.flag ?? 'FLAG{fmt_string_arbitrary_write}';
+        return `[*] Auditando entrada en ${path}...\n[+] Escritura de formato detectada sobre variable de control.\n${flag}`;
+      }
+      if (inputSpec.includes('%p') || inputSpec.includes('%x') || inputSpec.includes('$p') || inputSpec.includes('$x')) {
+        return `[*] Salida de printf controlado en ${path}:\n0x7fffffffe120 0x401150 0x5555555551a0 0x7ffff7d904b0 0xdeadbeefcafebabe`;
+      }
+    }
+
+    if (kind === 'heap') {
+      const lower = inputSpec.toLowerCase();
+      if (lower.includes('tcache') || lower.includes('uaf')) {
+        this.#logKernel(`ctf-lab: ${path} tcache UAF lab verified`);
+        const flag = profile.flag ?? 'FLAG{glibc_tcache_uaf_mastered}';
+        return `[*] Analizando asignador glibc 2.40 tcache en ${path}...\n[+] Referencia colgante (UAF) en chunk 0x50 verificada.\n${flag}`;
+      }
+    }
+
+    if (kind === 'kernel') {
+      if (!this.#modules.some(m => m.name === 'kvuln')) {
+        throw new ShellError(1, 'El módulo kvuln no está cargado. Ejecuta primero: sudo insmod /opt/kernel/kvuln.ko');
+      }
+      if (inputSpec.includes('0x1337') || inputSpec.toLowerCase().includes('ioctl')) {
+        this.#logKernel('kvuln: ioctl 0x1337 diagnostic challenge completed');
+        const flag = profile.flag ?? 'FLAG{ring0_kernel_lpe_defcon}';
+        return `[*] Comunicando con /dev/kvuln (cmd=0x1337)...\n[+] Flujo de diagnóstico Ring-0 completado.\n${flag}`;
+      }
+      return '[*] /dev/kvuln listo. Envía parámetro ioctl=0x1337 tras revisar /proc/kallsyms y objdump -d /opt/kernel/kvuln.ko.';
+    }
+
+    const { totalLen, lastAddr } = parsePwnPayload(inputSpec);
     if (profile.overflowOffset === null) {
-      return `[*] Ejecutando ${path} con payload de ${totalLen} bytes...\n[+] El binario procesó la entrada de forma segura (sin overflow directo de stack).`;
+      return `[*] Ejecutando ${path} con entrada de ${totalLen} bytes...\n[+] El binario procesó la entrada de forma segura (sin desbordamiento de pila).`;
     }
     const offset = profile.overflowOffset;
     if (totalLen <= offset) {
-      return `[*] Ejecutando ${path} con ${totalLen} bytes (offset crítico: ${offset}).\n[+] Salida normal (exit 0). Prueba incrementar el payload.`;
+      return `[*] Ejecutando ${path} con ${totalLen} bytes (offset crítico: ${offset}).\n[+] Salida normal (exit 0). Prueba incrementar la longitud de entrada.`;
     }
     if (profile.canary) {
       this.#logKernel(`kernel: ${path}[998]: stack smashing detected (canary corrupted)`);
@@ -1632,9 +2416,9 @@ export class Session {
       const normAddr = lastAddr.replace(/^0x/i, '').replace(/^0+/, '').toLowerCase();
       const normWin = profile.winAddr.replace(/^0x/i, '').replace(/^0+/, '').toLowerCase();
       if (normAddr === normWin && totalLen >= offset + 4) {
-        this.#logKernel(`pwn: RIP hijacked in ${path} -> ${profile.winAddr}`);
-        const flag = profile.flag ?? 'FLAG{pwned}';
-        return `[*] Ejecutando ${path}...\n[+] Buffer overflow detectado en offset ${offset}!\n[+] RIP sobrescrito -> ${profile.winAddr} <win>\n[+] Shell interactiva obtenida (# root)\n${flag}`;
+        this.#logKernel(`ctf-lab: control flow verified in ${path} -> ${profile.winAddr}`);
+        const flag = profile.flag ?? 'FLAG{custom_elf_verified}';
+        return `[*] Ejecutando ${path}...\n[+] Desbordamiento controlado en offset ${offset}.\n[+] Flujo redirigido -> ${profile.winAddr} <win>\n${flag}`;
       }
     }
     this.#logKernel(`kernel: ${path}[999]: segfault at 0x4141414141414141 ip 0x4141414141414141`);
@@ -1741,7 +2525,7 @@ export class Session {
     }
     const srcPath = this.#resolve(srcFile);
     const srcNode = this.#nodes.get(srcPath);
-    if (!srcNode || srcNode.type === 'dir') throw new ShellError(1, `No existe el fuente: ${srcPath}`);
+    if (!srcNode || srcNode.type !== 'file') throw new ShellError(1, `No existe el fuente: ${srcPath}`);
     const outPath = this.#resolve(outFile);
     const hasWin = srcNode.content.includes('win(');
     const elf = `\x7fELF\x02\x01\x01\x00[ELF64-x86_64|PIE=${pie ? 1 : 0}|NX=${nx ? 1 : 0}|CANARY=${canary ? 1 : 0}|RELRO=${pie ? 'Full' : 'Partial'}|ENTRY=0x401050${hasWin ? '|WIN=0x00401196' : ''}|BUF=72]compiled_from_${fileName(srcPath)}\0FLAG{compiled_custom_elf}\0`;
@@ -1765,7 +2549,7 @@ export class Session {
     if (!srcFile) throw new ShellError(2, 'Uso: rustc <archivo.rs> [-o salida]');
     const srcPath = this.#resolve(srcFile);
     const srcNode = this.#nodes.get(srcPath);
-    if (!srcNode || srcNode.type === 'dir') throw new ShellError(1, `No existe el fuente Rust: ${srcPath}`);
+    if (!srcNode || srcNode.type !== 'file') throw new ShellError(1, `No existe el fuente Rust: ${srcPath}`);
     const outName = outFile ?? fileName(srcPath).replace(/\.rs$/, '');
     const outPath = this.#resolve(outName);
     const elf = `\x7fELF\x02\x01\x01\x00[ELF64-x86_64|PIE=1|NX=1|CANARY=1|RELRO=Full|CET=1|ENTRY=0x1140]rustc_binary_${fileName(srcPath)}\0`;
@@ -1784,6 +2568,7 @@ export class Session {
     const node = this.#nodes.get(path);
     if (!node) throw new ShellError(1, `No existe: ${path}`);
     if (node.type === 'dir') throw new ShellError(1, `Es un directorio: ${path}`);
+    if (node.type === 'binary') throw new ShellError(1, `No es un script de texto: ${path}`);
     const out = [];
     for (const line of node.content.split(/\r?\n/)) {
       const trimmed = line.trim();
@@ -1826,6 +2611,7 @@ export class Session {
     const node = this.#nodes.get(path);
     if (!node) throw new ShellError(1, `No existe el script: ${path}`);
     if (node.type === 'dir') throw new ShellError(1, `Es un directorio: ${path}`);
+    if (node.type === 'binary') throw new ShellError(1, `Archivo binario no ejecutable como script: ${path}`);
     const out = [];
     for (const rawLine of node.content.split(/\r?\n/)) {
       const line = rawLine.trim();
@@ -1861,7 +2647,7 @@ export class Session {
       if (node.type !== 'dir') {
         sections.push(
           longFmt
-            ? `${formatMode(node)}  ${(node.owner || 'root').padEnd(6, ' ')}  ${String(utf8Len(node.content)).padStart(6, ' ')}  ${fileName(path)}`
+            ? `${formatMode(node)}  ${(node.owner || 'root').padEnd(6, ' ')}  ${String(nodeByteLen(node)).padStart(6, ' ')}  ${fileName(path)}`
             : fileName(path)
         );
         continue;
@@ -1880,7 +2666,7 @@ export class Session {
       const body = longFmt
         ? entries.map(([n, item]) => {
             const display = item.type === 'dir' && n !== '.' && n !== '..' ? `${n}/` : n;
-            const size = item.type === 'dir' ? 0 : utf8Len(item.content);
+            const size = item.type === 'dir' ? 0 : nodeByteLen(item);
             return `${formatMode(item)}  ${(item.owner || 'root').padEnd(6, ' ')}  ${String(size).padStart(6, ' ')}  ${display}`;
           }).join('\n')
         : entries.map(([n, item]) => (item.type === 'dir' && n !== '.' && n !== '..' ? `${n}/` : n)).join('  ');
@@ -1959,7 +2745,7 @@ export class Session {
       if (path !== start && !path.startsWith(prefix)) continue;
       const node = this.#nodes.get(path);
       if (typeFilter === 'd' && node.type !== 'dir') continue;
-      if (typeFilter === 'f' && node.type !== 'file') continue;
+      if (typeFilter === 'f' && node.type === 'dir') continue;
       if (namePat !== null && !globMatch(namePat, fileName(path))) continue;
       matches.push(path);
     }
@@ -1971,10 +2757,12 @@ export class Session {
     const path = this.#resolve(args[0]);
     const node = this.#nodes.get(path);
     if (!node) throw new ShellError(1, `No existe la ruta: ${path}`);
-    const size = node.type === 'dir' ? 0 : utf8Len(node.content);
+    const size = node.type === 'dir' ? 0 : nodeByteLen(node);
     const extra = node.type === 'dir'
       ? `Entradas:   ${this.#children(path).length}`
-      : `Líneas:     ${node.content ? node.content.split(/\r?\n/).length : 0}`;
+      : node.type === 'binary'
+        ? `Tipo dato:  binario (${size} bytes)`
+        : `Líneas:     ${node.content ? node.content.split(/\r?\n/).length : 0}`;
     return [
       `Ruta:       ${path}`,
       `Tipo:       ${node.type === 'dir' ? 'directorio' : 'archivo regular'}`,
@@ -1994,11 +2782,11 @@ export class Session {
       const node = this.#nodes.get(path);
       if (!node) throw new ShellError(1, `No existe la ruta: ${path}`);
       let total = 0;
-      if (node.type !== 'dir') total = utf8Len(node.content);
+      if (node.type !== 'dir') total = nodeByteLen(node);
       else {
         const prefix = path === '/' ? '/' : `${path}/`;
         for (const [k, v] of this.#nodes) {
-          if ((k === path || k.startsWith(prefix)) && v.type === 'file') total += utf8Len(v.content);
+          if ((k === path || k.startsWith(prefix)) && v.type !== 'dir') total += nodeByteLen(v);
         }
       }
       lines.push(`${String(total).padStart(8, ' ')} B  ${path}`);
@@ -2105,11 +2893,19 @@ export class Session {
       const tick = this.#nextTick();
       for (const [k, node] of toCopy) {
         const targetPath = finalDst === '/' ? k.slice(src.length) : `${finalDst}${k.slice(src.length)}`;
-        this.#nodes.set(targetPath, { ...node, modifiedTick: tick });
+        this.#nodes.set(targetPath, {
+          ...node,
+          bytes: node.bytes ? new Uint8Array(node.bytes) : undefined,
+          modifiedTick: tick,
+        });
       }
     } else {
       this.#requireDir(parentOf(finalDst));
-      this.#nodes.set(finalDst, { ...srcNode, modifiedTick: this.#nextTick() });
+      this.#nodes.set(finalDst, {
+        ...srcNode,
+        bytes: srcNode.bytes ? new Uint8Array(srcNode.bytes) : undefined,
+        modifiedTick: this.#nextTick(),
+      });
     }
   }
 
@@ -2351,8 +3147,7 @@ export class Session {
   }
 
   #cmdCksum(args, stdin) {
-    const text = this.#readInputOrFiles(args, stdin);
-    const bytes = utf8Enc.encode(text);
+    const bytes = this.#readRawInputOrFiles(args, stdin);
     let hash = 0xcbf29ce484222325n;
     const prime = 0x100000001b3n;
     const mask = 0xffffffffffffffffn;
@@ -2486,6 +3281,9 @@ export class Session {
       localhost: '127.0.0.1', '127.0.0.1': '127.0.0.1', 'wasm-vm': '127.0.0.1',
       gateway: '10.0.2.2', 'gateway.qemu': '10.0.2.2', '10.0.2.2': '10.0.2.2',
       eth0: '10.0.2.15', 'eth0.local': '10.0.2.15', '10.0.2.15': '10.0.2.15',
+      'dc-node01.ctf': '10.0.2.20', '10.0.2.20': '10.0.2.20',
+      'kern-box02.ctf': '10.0.2.30', '10.0.2.30': '10.0.2.30',
+      'heap-srv03.ctf': '10.0.2.40', '10.0.2.40': '10.0.2.40',
     };
     const ip = table[host];
     if (!ip) throw new ShellError(1, `ping: ${host}: Host inalcanzable desde red virtual QEMU aislada`);
@@ -2495,6 +3293,168 @@ export class Session {
     }
     lines.push(`--- ${host} ping statistics ---\n${count} packets transmitted, ${count} received, 0% packet loss`);
     return lines.join('\n');
+  }
+
+  #cmdLsmod() {
+    const lines = ['Module                  Size  Used by  Source'];
+    for (const m of this.#modules) {
+      lines.push(`${m.name.padEnd(22, ' ')} ${String(m.size).padStart(6, ' ')}  ${String(m.usedBy).padEnd(7, ' ')}  ${m.path}`);
+    }
+    return lines.join('\n');
+  }
+
+  #cmdModinfo(args) {
+    const target = args[0];
+    if (!target) throw new ShellError(2, 'Uso: modinfo <modulo|ruta.ko>');
+    const loaded = this.#modules.find(m => m.name === target || m.path === target);
+    if (loaded) {
+      return [
+        `filename:       ${loaded.path}`,
+        `name:           ${loaded.name}`,
+        `description:    ${loaded.description}`,
+        'vermagic:       6.12.0-wasm64-ebpf SMP preempt mod_unload',
+        'license:        GPL',
+      ].join('\n');
+    }
+    const path = this.#resolve(target);
+    const node = this.#nodes.get(path);
+    if (!node || node.type === 'dir') throw new ShellError(1, `Módulo no encontrado: ${target}`);
+    const prof = parseElfProfile(path, nodeBytes(node));
+    if (!prof) throw new ShellError(1, `Módulo no válido: ${target}`);
+    return [
+      `filename:       ${path}`,
+      `name:           ${prof.name.replace(/\.ko$/, '')}`,
+      'vermagic:       6.12.0-wasm64-ebpf SMP',
+      `arch:           ${prof.arch}`,
+      `entry:          ${prof.entry}`,
+    ].join('\n');
+  }
+
+  #cmdInsmod(args) {
+    if (this.current_user() !== 'root') {
+      throw new ShellError(1, 'insmod: operación permitida solo para root (usa sudo insmod <ruta.ko>)');
+    }
+    const raw = args[0];
+    if (!raw) throw new ShellError(2, 'Uso: insmod <ruta.ko>');
+    const path = this.#resolve(raw);
+    const node = this.#nodes.get(path);
+    if (!node || node.type === 'dir') throw new ShellError(1, `No existe el módulo: ${path}`);
+    const prof = parseElfProfile(path, nodeBytes(node));
+    if (!prof) throw new ShellError(1, `Formato .ko ELF inválido: ${path}`);
+    const modName = prof.name.replace(/\.ko$/, '');
+    if (this.#modules.some(m => m.name === modName)) {
+      throw new ShellError(1, `insmod: el módulo '${modName}' ya está cargado`);
+    }
+    this.#modules.push({
+      name: modName,
+      size: Math.max(nodeByteLen(node), 16384),
+      usedBy: 0,
+      path,
+      description: `Módulo cargable LKM (${modName})`,
+    });
+    this.#logKernel(`kernel: ${modName}: module loaded from ${path}`);
+    return `Módulo '${modName}' cargado en el kernel.`;
+  }
+
+  #cmdRmmod(args) {
+    if (this.current_user() !== 'root') {
+      throw new ShellError(1, 'rmmod: operación permitida solo para root (usa sudo rmmod <modulo>)');
+    }
+    const name = args[0];
+    if (!name) throw new ShellError(2, 'Uso: rmmod <modulo>');
+    const idx = this.#modules.findIndex(m => m.name === name);
+    if (idx === -1) throw new ShellError(1, `rmmod: '${name}' no está cargado`);
+    if (this.#modules[idx].path === '(built-in)') {
+      throw new ShellError(1, `rmmod: '${name}' es un módulo integrado en uso`);
+    }
+    this.#modules.splice(idx, 1);
+    this.#logKernel(`kernel: ${name}: module unloaded`);
+    return `Módulo '${name}' descargado.`;
+  }
+
+  #cmdCapsh() {
+    if (this.current_user() === 'root') {
+      return 'Current: cap_chown,cap_dac_override,cap_sys_module,cap_sys_admin,cap_bpf,cap_net_raw=ep\nBounding set: full';
+    }
+    return 'Current: = (sin capacidades privilegiadas; usuario guest)';
+  }
+
+  #cmdMachines() {
+    return [
+      'Red de laboratorio virtual (10.0.2.0/24):',
+      'IP          HOST            SISTEMA                  PUERTOS ABIERTOS        NIVEL',
+      '10.0.2.20   dc-node01.ctf   WasmOS / Linux 6.12      22/ssh, 31337/rop-svc   DEF CON Quals',
+      '10.0.2.30   kern-box02.ctf  Linux 6.12 (LKM Lab)     22/ssh, 9001/diag-svc   Kernel Ring-0',
+      '10.0.2.40   heap-srv03.ctf  Ubuntu 24.04 glibc 2.40  22/ssh, 4444/heap-svc   Heap / Tcache',
+    ].join('\n');
+  }
+
+  #cmdNmap(args) {
+    const target = args.find(a => !a.startsWith('-')) ?? '10.0.2.0/24';
+    if (target === '10.0.2.0/24' || target === 'all') {
+      return [
+        'Nmap scan report for 10.0.2.0/24 (Red virtual del laboratorio):',
+        'Host 10.0.2.15 (wasm-vm)       -> 22/tcp open ssh',
+        'Host 10.0.2.20 (dc-node01.ctf) -> 22/tcp open ssh, 31337/tcp open rop-service',
+        'Host 10.0.2.30 (kern-box02.ctf)-> 22/tcp open ssh, 9001/tcp open kernel-diag',
+        'Host 10.0.2.40 (heap-srv03.ctf)-> 22/tcp open ssh, 4444/tcp open heap-notes',
+      ].join('\n');
+    }
+    if (target === '10.0.2.20' || target === 'dc-node01.ctf') {
+      return 'Nmap scan report for dc-node01.ctf (10.0.2.20):\nPORT      STATE SERVICE     VERSION\n22/tcp    open  ssh         OpenSSH 9.6\n31337/tcp open  rop-service rop_gate ELF64 (NX enabled, No PIE)';
+    }
+    if (target === '10.0.2.30' || target === 'kern-box02.ctf') {
+      return 'Nmap scan report for kern-box02.ctf (10.0.2.30):\nPORT      STATE SERVICE     VERSION\n22/tcp    open  ssh         OpenSSH 9.6\n9001/tcp  open  kernel-diag kvuln.ko ioctl 0x1337 verifier';
+    }
+    if (target === '10.0.2.40' || target === 'heap-srv03.ctf') {
+      return 'Nmap scan report for heap-srv03.ctf (10.0.2.40):\nPORT      STATE SERVICE     VERSION\n22/tcp    open  ssh         OpenSSH 9.6\n4444/tcp  open  heap-notes  glibc 2.40 tcache allocator';
+    }
+    throw new ShellError(1, `nmap: nodo desconocido en red 10.0.2.0/24: ${target}`);
+  }
+
+  #cmdNc(args) {
+    if (args.length < 2) throw new ShellError(2, 'Uso: nc <host> <puerto> [entrada]');
+    const [host, port] = args;
+    const data = args.slice(2).join(' ');
+    if ((host === '10.0.2.20' || host === 'dc-node01.ctf') && port === '31337') {
+      if (data.includes('0x40123b') && data.includes('0x402040') && data.includes('0x401090')) {
+        return 'Connected to dc-node01.ctf:31337\n[rop-service] Verificación ROP completada.\nFLAG{defcon_dc_node01_rop_verified}';
+      }
+      return "Connected to dc-node01.ctf:31337\n[rop-service] Esperando cadena ROP (usa 'nc 10.0.2.20 31337 A*40+0x40123b+0x402040+0x401090').";
+    }
+    if ((host === '10.0.2.30' || host === 'kern-box02.ctf') && port === '9001') {
+      if (data.includes('0x1337')) {
+        return 'Connected to kern-box02.ctf:9001\n[kernel-diag] Diagnóstico ioctl 0x1337 verificado.\nFLAG{kern_box02_ring0_verified}';
+      }
+      return "Connected to kern-box02.ctf:9001\n[kernel-diag] Servicio LKM activo. Envía 'ioctl=0x1337'.";
+    }
+    if ((host === '10.0.2.40' || host === 'heap-srv03.ctf') && port === '4444') {
+      const lower = data.toLowerCase();
+      if (lower.includes('tcache') || lower.includes('uaf')) {
+        return 'Connected to heap-srv03.ctf:4444\n[heap-notes] Prueba tcache verificada.\nFLAG{heap_srv03_tcache_verified}';
+      }
+      return "Connected to heap-srv03.ctf:4444\n[heap-notes] Servicio glibc 2.40 activo. Envía 'tcache'.";
+    }
+    throw new ShellError(1, `nc: conexión rechazada o puerto cerrado en ${host}:${port}`);
+  }
+
+  #cmdSsh(args) {
+    const target = args[0];
+    if (!target) throw new ShellError(2, 'Uso: ssh <usuario@host>');
+    const host = target.split('@').pop() || target;
+    if (host === '10.0.2.20' || host === 'dc-node01.ctf') {
+      return 'ssh: banner dc-node01.ctf (OpenSSH 9.6) — Autenticación por clave requerida; servicio CTF activo en puerto 31337.';
+    }
+    if (host === '10.0.2.30' || host === 'kern-box02.ctf') {
+      return 'ssh: banner kern-box02.ctf (OpenSSH 9.6) — Autenticación por clave requerida; servicio LKM en puerto 9001.';
+    }
+    if (host === '10.0.2.40' || host === 'heap-srv03.ctf') {
+      return 'ssh: banner heap-srv03.ctf (OpenSSH 9.6) — Autenticación por clave requerida; servicio heap en puerto 4444.';
+    }
+    if (host === 'localhost' || host === '127.0.0.1' || host === 'wasm-vm') {
+      return "ssh: conectado localmente a wasm-vm (usa 'su' para cambiar de usuario).";
+    }
+    throw new ShellError(255, `ssh: Could not resolve hostname ${host}`);
   }
 
   #cmdCurl(args) {
@@ -2541,16 +3501,20 @@ export class Session {
     const keys = Array.from(this.#nodes.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     for (const path of keys) {
       const node = this.#nodes.get(path);
-      if (node?.type !== 'file') continue;
-      const prof = parseElfProfile(path, node.content);
+      if (!node || node.type === 'dir') continue;
+      const prof = parseElfProfile(path, nodeBytes(node));
       if (prof) {
         items.push({
           path,
           name: prof.name,
+          arch: prof.arch,
+          isReal: prof.isReal,
           pie: prof.pie,
           nx: prof.nx,
           canary: prof.canary,
           relro: prof.relro,
+          cet: prof.cet,
+          stripped: prof.stripped,
         });
       }
     }
@@ -2563,7 +3527,11 @@ export class Session {
       const proc = this.#readVirtualProc(path);
       if (proc !== null) return proc;
       const node = this.#nodes.get(path);
-      return node?.type === 'file' ? node.content : '';
+      if (!node || node.type === 'dir') return '';
+      if (node.type === 'binary') {
+        return `[Archivo binario: ${node.bytes.length} bytes]\n\n${formatXxd(node.bytes.subarray(0, 256))}`;
+      }
+      return node.content;
     } catch { return ''; }
   }
 
@@ -2573,6 +3541,18 @@ export class Session {
       this.#writeFile(path, content, false, this.current_user());
       return true;
     } catch { return false; }
+  }
+
+  write_binary_direct(rawPath, bytes) {
+    try {
+      const path = this.#resolve(rawPath);
+      this.#writeBinary(path, bytes, this.current_user());
+      return true;
+    } catch { return false; }
+  }
+
+  kernel_modules_json() {
+    return JSON.stringify(this.#modules);
   }
 
   dmesg_text() { return this.#dmesg.join('\n'); }
@@ -2607,7 +3587,12 @@ export class Session {
   save_snapshot(name) {
     if (!name || !name.trim()) return false;
     const clonedNodes = new Map();
-    for (const [k, v] of this.#nodes) clonedNodes.set(k, { ...v });
+    for (const [k, v] of this.#nodes) {
+      clonedNodes.set(k, {
+        ...v,
+        bytes: v.bytes ? new Uint8Array(v.bytes) : undefined,
+      });
+    }
     this.#snapshots.set(name, {
       name,
       cwd: this.#cwd,
@@ -2618,6 +3603,7 @@ export class Session {
       processes: this.#processes.map(p => ({ ...p })),
       sysctl: new Map(this.#sysctl),
       ebpfProbes: this.#ebpfProbes.map(p => ({ ...p })),
+      modules: this.#modules.map(m => ({ ...m })),
       nextPid: this.#nextPid,
     });
     this.#logKernel(`qemu-vm: snapshot '${name}' guardada`);
@@ -2628,13 +3614,16 @@ export class Session {
     const snap = this.#snapshots.get(name);
     if (!snap) return false;
     this.#cwd = snap.cwd;
-    this.#nodes = new Map(Array.from(snap.nodes, ([k, v]) => [k, { ...v }]));
+    this.#nodes = new Map(
+      Array.from(snap.nodes, ([k, v]) => [k, { ...v, bytes: v.bytes ? new Uint8Array(v.bytes) : undefined }])
+    );
     this.#env = new Map(snap.env);
     this.#aliases = new Map(snap.aliases);
     this.#services = snap.services.map(s => ({ ...s }));
     this.#processes = snap.processes.map(p => ({ ...p }));
     if (snap.sysctl) this.#sysctl = new Map(snap.sysctl);
     if (snap.ebpfProbes) this.#ebpfProbes = snap.ebpfProbes.map(p => ({ ...p }));
+    if (snap.modules) this.#modules = snap.modules.map(m => ({ ...m }));
     this.#nextPid = snap.nextPid;
     this.#logKernel(`qemu-vm: snapshot '${name}' restaurada`);
     return true;
@@ -2654,7 +3643,7 @@ export class Session {
         if (!node) continue;
         items.push({
           name, path: full, isDir: node.type === 'dir',
-          bytes: node.type === 'dir' ? 0 : utf8Len(node.content),
+          bytes: node.type === 'dir' ? 0 : nodeByteLen(node),
           mode: formatMode(node), owner: node.owner || 'root',
         });
       }
@@ -2667,11 +3656,14 @@ export class Session {
     const keys = Array.from(this.#nodes.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     for (const path of keys) {
       const node = this.#nodes.get(path);
-      entries.push(
-        node.type === 'dir'
-          ? { path, type: 'dir', mode: node.mode, owner: node.owner || 'root' }
-          : { path, type: 'file', content: node.content, mode: node.mode, owner: node.owner || 'root' }
-      );
+      if (node.type === 'dir') {
+        entries.push({ path, type: 'dir', mode: node.mode, owner: node.owner || 'root' });
+      } else if (node.type === 'binary') {
+        const hex = Array.from(node.bytes, b => b.toString(16).padStart(2, '0')).join('');
+        entries.push({ path, type: 'binary', hex, mode: node.mode, owner: node.owner || 'root' });
+      } else {
+        entries.push({ path, type: 'file', content: node.content, mode: node.mode, owner: node.owner || 'root' });
+      }
     }
     return JSON.stringify({ cwd: this.#cwd, entries }, null, 2);
   }
@@ -2687,6 +3679,16 @@ export class Session {
       if (entry.type === 'dir') {
         nextNodes.set(entry.path, {
           type: 'dir', mode: Number(entry.mode ?? 0o755), owner: String(entry.owner ?? 'root'), modifiedTick: this.#nextTick(),
+        });
+      } else if (entry.type === 'binary' && typeof entry.hex === 'string') {
+        const len = Math.floor(entry.hex.length / 2);
+        const bytes = new Uint8Array(len);
+        for (let i = 0; i < len; i += 1) {
+          const byte = Number.parseInt(entry.hex.slice(i * 2, i * 2 + 2), 16);
+          bytes[i] = Number.isFinite(byte) ? byte : 0;
+        }
+        nextNodes.set(entry.path, {
+          type: 'binary', bytes, mode: Number(entry.mode ?? 0o755), owner: String(entry.owner ?? 'guest'), modifiedTick: this.#nextTick(),
         });
       } else if (entry.type === 'file') {
         nextNodes.set(entry.path, {

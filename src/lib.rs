@@ -3,6 +3,7 @@ mod parser;
 mod reversing;
 mod vfs;
 
+use crate::reversing::format_xxd;
 use commands::{ShellState, COMMAND_LIST};
 use parser::split_chain;
 use reversing::parse_elf_profile;
@@ -188,18 +189,23 @@ impl Session {
     pub fn list_elf_binaries_json(&self) -> String {
         let mut items = Vec::new();
         for (path, node) in &self.state.vfs.nodes {
-            if let NodeKind::File(content) = &node.kind {
-                if let Some(prof) = parse_elf_profile(path, content) {
-                    items.push(format!(
-                        "{{\"path\":\"{}\",\"name\":\"{}\",\"pie\":{},\"nx\":{},\"canary\":{},\"relro\":\"{}\"}}",
-                        escape_json(path),
-                        escape_json(&prof.name),
-                        prof.pie,
-                        prof.nx,
-                        prof.canary,
-                        escape_json(&prof.relro)
-                    ));
-                }
+            if node.is_dir() {
+                continue;
+            }
+            if let Some(prof) = parse_elf_profile(path, node.as_bytes()) {
+                items.push(format!(
+                    "{{\"path\":\"{}\",\"name\":\"{}\",\"arch\":\"{}\",\"isReal\":{},\"pie\":{},\"nx\":{},\"canary\":{},\"relro\":\"{}\",\"cet\":{},\"stripped\":{}}}",
+                    escape_json(path),
+                    escape_json(&prof.name),
+                    escape_json(&prof.arch),
+                    prof.is_real,
+                    prof.pie,
+                    prof.nx,
+                    prof.canary,
+                    escape_json(&prof.relro),
+                    prof.cet,
+                    prof.stripped
+                ));
             }
         }
         format!("[{}]", items.join(","))
@@ -215,6 +221,11 @@ impl Session {
         };
         match self.state.vfs.nodes.get(&path).map(|n| &n.kind) {
             Some(NodeKind::File(content)) => content.clone(),
+            Some(NodeKind::Binary(bytes)) => format!(
+                "[Archivo binario: {} bytes]\n\n{}",
+                bytes.len(),
+                format_xxd(&bytes[..bytes.len().min(256)])
+            ),
             _ => String::new(),
         }
     }
@@ -232,6 +243,40 @@ impl Session {
             .vfs
             .write_file(path, content.to_string(), false, &owner)
             .is_ok()
+    }
+
+    pub fn write_binary_direct(&mut self, raw_path: &str, bytes: &[u8]) -> bool {
+        let Ok(path) = self
+            .state
+            .vfs
+            .resolve(&self.state.cwd, self.state.home(), raw_path)
+        else {
+            return false;
+        };
+        let owner = self.state.current_user().to_string();
+        self.state
+            .vfs
+            .write_binary(path, bytes.to_vec(), &owner)
+            .is_ok()
+    }
+
+    pub fn kernel_modules_json(&self) -> String {
+        let items: Vec<String> = self
+            .state
+            .modules
+            .iter()
+            .map(|m| {
+                format!(
+                    "{{\"name\":\"{}\",\"size\":{},\"usedBy\":{},\"path\":\"{}\",\"description\":\"{}\"}}",
+                    escape_json(&m.name),
+                    m.size,
+                    m.used_by,
+                    escape_json(&m.path),
+                    escape_json(&m.description)
+                )
+            })
+            .collect();
+        format!("[{}]", items.join(","))
     }
 
     pub fn dmesg_text(&self) -> String {
@@ -359,6 +404,10 @@ impl Session {
                 NodeKind::File(text) => {
                     format!("\"type\":\"file\",\"content\":\"{}\"", escape_json(text))
                 }
+                NodeKind::Binary(bytes) => {
+                    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                    format!("\"type\":\"binary\",\"hex\":\"{hex}\"")
+                }
             };
             entries.push(format!(
                 "{{\"path\":\"{}\",{content_field},\"mode\":{},\"owner\":\"{}\"}}",
@@ -466,13 +515,24 @@ mod tests {
     #[test]
     fn pwn_reversing_ebpf_and_compilers() {
         let mut s = Session::new();
+        assert!(s.execute("file /opt/ctf/vuln_stack").contains("ELF64"));
         assert!(s.execute("checksec /opt/ctf/vuln_stack").contains("No canary"));
+        assert!(s.execute("readelf -l /opt/ctf/rop_gate").contains("GNU_STACK"));
         assert!(s.execute("objdump -d /opt/ctf/vuln_stack").contains("<win>"));
         assert!(s.execute("ropgadget /opt/ctf/vuln_stack").contains("pop rdi ; ret"));
         let pat = s.execute("cyclic 80");
         assert_eq!(pat.len(), 80);
         assert!(s.execute("cyclic -l aaad").contains("12"));
         assert!(s.execute("pwn /opt/ctf/vuln_stack A*72+0x00401196").contains("FLAG{stack_smashed_like_a_pro}"));
+        assert!(s.execute("pwn /opt/ctf/rop_gate A*40+0x40123b+0x402040+0x401090").contains("FLAG{rop_chain_nx_bypass_defcon}"));
+        assert!(s.execute("pwn /opt/ctf/fmt_vault %11$p").contains("0x7fffffffe120"));
+        assert!(s.execute("pwn /opt/ctf/fmt_vault %72c%11$n").contains("FLAG{fmt_string_arbitrary_write}"));
+        assert!(s.execute("sudo insmod /opt/kernel/kvuln.ko").contains("kvuln"));
+        assert!(s.execute("lsmod").contains("kvuln"));
+        assert!(s.execute("sysctl kernel.kptr_restrict=0").contains("= 0"));
+        assert!(s.execute("cat /proc/kallsyms").contains("kvuln_ioctl"));
+        assert!(s.execute("nmap 10.0.2.0/24").contains("dc-node01.ctf"));
+        assert!(s.execute("nc 10.0.2.20 31337 A*40+0x40123b+0x402040+0x401090").contains("FLAG{defcon_dc_node01_rop_verified}"));
         assert!(s.execute("ebpf stat").contains("trace_exec"));
         assert!(s.execute("sysctl kernel.randomize_va_space=0").contains("= 0"));
         assert!(s.execute("cc /home/guest/proyectos/vuln.c -fno-stack-protector -no-pie -o /tmp/myvuln").contains("compilado"));

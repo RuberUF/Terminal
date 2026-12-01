@@ -23,11 +23,21 @@ const state = {
 const uiCommands = ['clear', 'reset'];
 
 function preference(key, value) {
-  const name = `terminal-l0l:${key}`;
+  const name = `wasmos-workstation:${key}`;
+  const legacyName = `terminal-l0l:${key}`;
   try {
-    if (value === undefined) return JSON.parse(localStorage.getItem(name));
-    if (value === null) localStorage.removeItem(name);
-    else localStorage.setItem(name, JSON.stringify(value));
+    if (value === undefined) {
+      const current = localStorage.getItem(name);
+      if (current !== null) return JSON.parse(current);
+      const legacy = localStorage.getItem(legacyName);
+      return legacy !== null ? JSON.parse(legacy) : null;
+    }
+    if (value === null) {
+      localStorage.removeItem(name);
+      localStorage.removeItem(legacyName);
+    } else {
+      localStorage.setItem(name, JSON.stringify(value));
+    }
   } catch {
     return null;
   }
@@ -277,10 +287,81 @@ el('new-file-name').onkeydown = event => {
   }
 };
 
+function isBinaryUpload(bytes) {
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x7f &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0x4c &&
+    bytes[3] === 0x46
+  ) {
+    return true;
+  }
+  for (let i = 0; i < Math.min(bytes.length, 4096); i += 1) {
+    if (bytes[i] === 0) return true;
+  }
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+async function uploadFileIntoVfs(file, destDir) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const safeName = (file.name || 'uploaded.bin').replace(/[/\\]/g, '_');
+  const base = destDir === '/' ? '' : destDir.replace(/\/+$/, '');
+  const targetPath = `${base}/${safeName}`;
+  const binary = isBinaryUpload(bytes);
+  const ok = binary
+    ? state.session.write_binary_direct(targetPath, bytes)
+    : state.session.write_file_direct(targetPath, new TextDecoder('utf-8').decode(bytes));
+  if (!ok) return { ok: false, path: targetPath, isElf: false };
+  let isElf = false;
+  try {
+    const elfs = JSON.parse(state.session.list_elf_binaries_json());
+    isElf = elfs.some(item => item.path === targetPath);
+  } catch {
+    isElf = false;
+  }
+  return { ok: true, path: targetPath, isElf, size: bytes.length };
+}
+
+el('upload-file-btn').onclick = () => el('upload-file-input').click();
+el('upload-file-input').onchange = async event => {
+  const files = Array.from(event.target.files ?? []);
+  event.target.value = '';
+  if (files.length === 0 || !state.session) return;
+  const cwd = state.session.cwd();
+  let lastElf = '';
+  let uploadedCount = 0;
+  for (const file of files) {
+    const res = await uploadFileIntoVfs(file, cwd);
+    if (res.ok) {
+      uploadedCount += 1;
+      print(`Archivo subido: ${res.path} (${formatBytes(res.size)})${res.isElf ? ' [ELF]' : ''}`, 'notice');
+      if (res.isElf) lastElf = res.path;
+    }
+  }
+  if (lastElf) state.revBinary = lastElf;
+  if (uploadedCount > 0) {
+    feedback(`${uploadedCount} archivo(s) cargado(s) en ${cwd}.`);
+    refresh('upload');
+  } else {
+    feedback('No se pudieron cargar los archivos seleccionados.');
+  }
+};
+
 function openEditor(path) {
+  const content = state.session.preview_file(path);
+  if (content.startsWith('[Archivo binario:')) {
+    feedback('Archivo binario: usa xxd, file, readelf u objdump para analizarlo.');
+    return;
+  }
   state.editorPath = path;
   el('editor-path').textContent = path;
-  el('editor-textarea').value = state.session.preview_file(path);
+  el('editor-textarea').value = content;
   el('editor-panel').hidden = false;
   el('editor-textarea').focus();
 }
@@ -478,10 +559,39 @@ function renderProcessesAndServices() {
       return tr;
     })
   );
+
+  const labTbody = el('lab-nodes-tbody');
+  if (labTbody) {
+    const labNodes = [
+      { ip: '10.0.2.20', host: 'dc-node01.ctf', os: 'WasmOS / Linux 6.12', ports: '22/ssh, 31337/rop-svc', level: 'DEF CON Quals' },
+      { ip: '10.0.2.30', host: 'kern-box02.ctf', os: 'Linux 6.12 (LKM Lab)', ports: '22/ssh, 9001/diag-svc', level: 'Kernel Ring-0' },
+      { ip: '10.0.2.40', host: 'heap-srv03.ctf', os: 'Ubuntu 24.04 glibc 2.40', ports: '22/ssh, 4444/heap-svc', level: 'Heap / Tcache' },
+    ];
+    labTbody.replaceChildren(
+      ...labNodes.map(node => {
+        const tr = document.createElement('tr');
+        for (const [val, cls] of [
+          [node.ip, 'tabular'],
+          [node.host, 'mono'],
+          [node.os, ''],
+          [node.ports, 'mono'],
+          [node.level, ''],
+        ]) {
+          const td = document.createElement('td');
+          if (cls) td.className = cls;
+          td.textContent = val;
+          tr.append(td);
+        }
+        return tr;
+      })
+    );
+  }
 }
 
 function renderDmesg() {
   if (!state.session) return;
+  const lsmodEl = el('lsmod-output');
+  if (lsmodEl) lsmodEl.textContent = state.session.execute('lsmod');
   el('ebpf-output').textContent = state.session.execute('ebpf stat');
   el('sysctl-output').textContent = state.session.execute('sysctl -a');
   el('dmesg-output').textContent = state.session.dmesg_text();
@@ -495,10 +605,13 @@ function renderChecksecBar(elf, aslrEnabled) {
     return;
   }
   const cells = [
+    { key: 'Arquitectura', val: `${elf.arch || 'x86-64'}${elf.isReal ? ' (ELF real)' : ''}`, safe: true },
     { key: 'PIE', val: elf.pie ? 'Enabled' : 'No PIE', safe: elf.pie },
     { key: 'Stack Canary', val: elf.canary ? 'Found' : 'No canary', safe: elf.canary },
     { key: 'NX', val: elf.nx ? 'Enabled' : 'Disabled (RWX)', safe: elf.nx },
     { key: 'RELRO', val: elf.relro || 'Partial', safe: elf.relro === 'Full' },
+    { key: 'IBT / CET', val: elf.cet ? 'Enabled' : 'Disabled', safe: Boolean(elf.cet) },
+    { key: 'Stripped', val: elf.stripped ? 'Yes' : 'No', safe: !elf.stripped },
     { key: 'ASLR (Kernel)', val: aslrEnabled ? 'ON (2)' : 'OFF (0)', safe: aslrEnabled },
   ];
   bar.replaceChildren(
@@ -532,7 +645,7 @@ function renderReversing() {
   if (elfs.length === 0) {
     select.replaceChildren();
     renderChecksecBar(null, true);
-    el('rev-analysis-pre').textContent = 'No hay binarios ELF64 disponibles en el VFS.';
+    el('rev-analysis-pre').textContent = 'No hay binarios ELF disponibles en el VFS.';
     return;
   }
 
@@ -544,7 +657,7 @@ function renderReversing() {
     ...elfs.map(item => {
       const opt = document.createElement('option');
       opt.value = item.path;
-      opt.textContent = item.path;
+      opt.textContent = item.isReal ? `${item.path} [real]` : item.path;
       opt.selected = item.path === state.revBinary;
       return opt;
     })
@@ -562,8 +675,12 @@ function renderReversing() {
   let analysisText = '';
   if (state.revMode === 'disass') analysisText = state.session.execute(`objdump -d ${binPath}`);
   else if (state.revMode === 'rop') analysisText = state.session.execute(`ropgadget ${binPath}`);
+  else if (state.revMode === 'hdr') analysisText = state.session.execute(`readelf -h ${binPath}`);
+  else if (state.revMode === 'phdr') analysisText = state.session.execute(`readelf -l ${binPath}`);
+  else if (state.revMode === 'sec') analysisText = state.session.execute(`readelf -S ${binPath}`);
   else if (state.revMode === 'syms') analysisText = state.session.execute(`readelf -s ${binPath}`);
   else if (state.revMode === 'vmmap') analysisText = state.session.execute(`gdb ${binPath} vmmap`);
+  else if (state.revMode === 'heap') analysisText = state.session.execute(`gdb ${binPath} heap`);
   else if (state.revMode === 'xxd') analysisText = state.session.execute(`xxd ${binPath}`);
 
   el('rev-analysis-pre').textContent = analysisText;
@@ -695,10 +812,44 @@ el('vm-snapshot').onclick = () => {
 el('refresh-ps').onclick = renderProcessesAndServices;
 el('refresh-dmesg').onclick = renderDmesg;
 
+const scanLabBtn = el('scan-lab');
+if (scanLabBtn) {
+  scanLabBtn.onclick = () => {
+    if (!state.session) return;
+    const outBox = el('lab-nmap-output');
+    if (outBox) {
+      outBox.textContent = state.session.execute('nmap 10.0.2.0/24');
+      outBox.hidden = false;
+    }
+  };
+}
+
 el('rev-binary').onchange = event => {
   state.revBinary = event.target.value;
   renderReversing();
 };
+
+const revUploadBtn = el('rev-upload-btn');
+const revUploadInput = el('rev-upload-input');
+if (revUploadBtn && revUploadInput) {
+  revUploadBtn.onclick = () => revUploadInput.click();
+  revUploadInput.onchange = async event => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || !state.session) return;
+    const res = await uploadFileIntoVfs(file, '/tmp');
+    if (res.ok && res.isElf) {
+      state.revBinary = res.path;
+      feedback(`Binario ELF cargado en ${res.path}.`);
+      refresh('upload');
+    } else if (res.ok) {
+      feedback(`Archivo cargado en ${res.path} (no contiene cabecera ELF).`);
+      refresh('upload');
+    } else {
+      feedback('Error al cargar el archivo en /tmp.');
+    }
+  };
+}
 
 el('rev-refresh').onclick = renderReversing;
 
@@ -745,10 +896,17 @@ el('cyclic-needle').onkeydown = event => {
 };
 
 el('pwn-preset').onclick = () => {
-  state.revBinary = '/opt/ctf/vuln_stack';
-  el('pwn-payload').value = 'A*72+0x00401196';
-  renderReversing();
-  feedback('Payload win cargado para /opt/ctf/vuln_stack.');
+  const presets = {
+    '/opt/ctf/vuln_stack': 'A*72+0x00401196',
+    '/opt/ctf/rop_gate': 'A*40+0x40123b+0x402040+0x401090',
+    '/opt/ctf/fmt_vault': '%72c%11$n',
+    '/opt/ctf/heap_notes': 'tcache_uaf',
+    '/opt/kernel/kvuln.ko': 'ioctl=0x1337',
+  };
+  const bin = state.revBinary || '/opt/ctf/vuln_stack';
+  const preset = presets[bin] ?? 'A*72+0x00401196';
+  el('pwn-payload').value = preset;
+  feedback(`Entrada sugerida cargada para ${bin}.`);
 };
 
 function runPwnExploit() {
@@ -1002,7 +1160,7 @@ try {
   el('runtime-mode').textContent = state.engineLabel;
   startSession();
   prepareCommands();
-  for (const id of ['clear', 'reset', 'export-fs', 'import-fs', 'vm-pause', 'vm-snapshot', 'new-file-btn']) {
+  for (const id of ['clear', 'reset', 'export-fs', 'import-fs', 'vm-pause', 'vm-snapshot', 'new-file-btn', 'upload-file-btn']) {
     if (el(id)) el(id).disabled = false;
   }
   if (document.activeElement === document.body) {

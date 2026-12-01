@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Terminal-L0L — Estación Virtual QEMU / WebAssembly</title>
-    <meta name="description" content="Máquina virtual POSIX en Rust y WebAssembly con consolas TTY múltiples, monitor QEMU, gestor de procesos y servicios, editor integrado e instantáneas.">
-    <meta property="og:title" content="Terminal-L0L — Estación Virtual QEMU / WebAssembly">
-    <meta property="og:description" content="Máquina virtual POSIX en Rust y WebAssembly con consolas TTY múltiples, monitor QEMU, gestor de procesos y servicios, editor integrado e instantáneas.">
+    <title>WasmOS Workstation — Estación Virtual QEMU / WebAssembly</title>
+    <meta name="description" content="Estación virtual POSIX en Rust y WebAssembly con Kernel 6.12, análisis ELF32/ELF64, módulos LKM, consolas TTY, monitor QEMU, procesos e instantáneas.">
+    <meta property="og:title" content="WasmOS Workstation — Estación Virtual QEMU / WebAssembly">
+    <meta property="og:description" content="Estación virtual POSIX en Rust y WebAssembly con Kernel 6.12, análisis ELF32/ELF64, módulos LKM, consolas TTY, monitor QEMU, procesos e instantáneas.">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -15,7 +15,7 @@
   </head>
   <body>
     <header class="topbar">
-      <a href="/" class="brand">Terminal-L0L</a>
+      <a href="/" class="brand">WasmOS Workstation</a>
 
       <div class="topbar-meta" aria-label="Estado de la máquina virtual">
         <span>QEMU-WASM Q35</span>
@@ -144,15 +144,36 @@
               <tbody id="processes-tbody"></tbody>
             </table>
           </div>
+
+          <div class="panel-section">
+            <div class="panel-header">
+              <h2>Red de laboratorio virtual (10.0.2.0/24)</h2>
+              <button type="button" id="scan-lab" class="btn-inline">Escanear (nmap)</button>
+            </div>
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>IP</th>
+                  <th>Host</th>
+                  <th>Sistema</th>
+                  <th>Puertos abiertos</th>
+                  <th>Nivel</th>
+                </tr>
+              </thead>
+              <tbody id="lab-nodes-tbody"></tbody>
+            </table>
+            <pre id="lab-nmap-output" class="dmesg-pre" hidden></pre>
+          </div>
         </div>
 
         <div id="view-dmesg" class="panel-view" hidden>
           <div class="panel-section">
             <div class="panel-header">
-              <h2>Sondas eBPF y parámetros del kernel (sysctl)</h2>
+              <h2>Módulos del kernel (lsmod), sondas eBPF y sysctl</h2>
               <button type="button" id="refresh-dmesg" class="btn-inline">Actualizar</button>
             </div>
             <div class="kernel-grid">
+              <pre id="lsmod-output" class="dmesg-pre"></pre>
               <pre id="ebpf-output" class="dmesg-pre"></pre>
               <pre id="sysctl-output" class="dmesg-pre"></pre>
             </div>
@@ -173,6 +194,8 @@
               <div class="rev-controls">
                 <label class="rev-label" for="rev-binary">Binario ELF</label>
                 <select id="rev-binary" class="rev-select" aria-label="Seleccionar binario ELF"></select>
+                <button type="button" id="rev-upload-btn" class="btn-inline">Subir ELF</button>
+                <input type="file" id="rev-upload-input" hidden>
                 <button type="button" id="rev-aslr-toggle" class="btn-inline">ASLR: ON (2)</button>
                 <button type="button" id="rev-refresh" class="btn-inline">Recargar</button>
               </div>
@@ -183,8 +206,12 @@
             <div class="rev-subtabs" role="tablist" aria-label="Vistas de análisis ELF">
               <button type="button" class="btn-inline rev-mode-btn is-active" data-rev-mode="disass">objdump -d</button>
               <button type="button" class="btn-inline rev-mode-btn" data-rev-mode="rop">ROP Gadgets</button>
+              <button type="button" class="btn-inline rev-mode-btn" data-rev-mode="hdr">readelf -h</button>
+              <button type="button" class="btn-inline rev-mode-btn" data-rev-mode="phdr">readelf -l</button>
+              <button type="button" class="btn-inline rev-mode-btn" data-rev-mode="sec">readelf -S</button>
               <button type="button" class="btn-inline rev-mode-btn" data-rev-mode="syms">readelf -s</button>
               <button type="button" class="btn-inline rev-mode-btn" data-rev-mode="vmmap">gdb vmmap</button>
+              <button type="button" class="btn-inline rev-mode-btn" data-rev-mode="heap">gdb heap</button>
               <button type="button" class="btn-inline rev-mode-btn" data-rev-mode="xxd">xxd</button>
             </div>
 
@@ -193,8 +220,8 @@
 
           <div class="panel-section">
             <div class="panel-header">
-              <h2>Banco de exploits (Cyclic + PWN)</h2>
-              <button type="button" id="pwn-preset" class="btn-inline">Cargar payload win</button>
+              <h2>Banco de verificación binaria (Cyclic + PWN)</h2>
+              <button type="button" id="pwn-preset" class="btn-inline">Cargar entrada sugerida</button>
             </div>
 
             <div class="pwn-tools-grid">
@@ -226,6 +253,8 @@
             <h2>Explorador</h2>
             <div class="explorer-actions">
               <button type="button" id="new-file-btn" class="btn-inline" disabled>+ Archivo</button>
+              <button type="button" id="upload-file-btn" class="btn-inline" disabled>Subir</button>
+              <input type="file" id="upload-file-input" multiple hidden>
               <button type="button" id="up-dir" class="btn-inline" title="Subir al directorio padre" disabled>Subir ..</button>
             </div>
           </div>
@@ -272,7 +301,7 @@
 
         <section class="inspector-section mascot-section">
           <div class="mascot-frame">
-            <img src="imgs/noc1.png" alt="Ilustración de Terminal-L0L" referrerpolicy="no-referrer" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
+            <img src="imgs/noc1.png" alt="Ilustración de WasmOS Workstation" referrerpolicy="no-referrer" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
             <div class="mascot-fallback" style="display:none">
               <span class="mono">QEMU-WASM</span>
               <span>Estación virtual en memoria</span>
