@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Terminal-L0L — Consola POSIX en WebAssembly</title>
-    <meta name="description" content="Terminal virtual POSIX construida en Rust y WebAssembly con sistema de archivos en memoria, tuberías, redirecciones y explorador interactivo.">
-    <meta property="og:title" content="Terminal-L0L — Consola POSIX en WebAssembly">
-    <meta property="og:description" content="Terminal virtual POSIX construida en Rust y WebAssembly con sistema de archivos en memoria, tuberías, redirecciones y explorador interactivo.">
+    <title>Terminal-L0L — Estación Virtual QEMU / WebAssembly</title>
+    <meta name="description" content="Máquina virtual POSIX en Rust y WebAssembly con consolas TTY múltiples, monitor QEMU, gestor de procesos y servicios, editor integrado e instantáneas.">
+    <meta property="og:title" content="Terminal-L0L — Estación Virtual QEMU / WebAssembly">
+    <meta property="og:description" content="Máquina virtual POSIX en Rust y WebAssembly con consolas TTY múltiples, monitor QEMU, gestor de procesos y servicios, editor integrado e instantáneas.">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -17,7 +17,13 @@
     <header class="topbar">
       <a href="/" class="brand">Terminal-L0L</a>
 
-      <div class="topbar-meta" aria-label="Estado de la sesión">
+      <div class="topbar-meta" aria-label="Estado de la máquina virtual">
+        <span>QEMU-WASM Q35</span>
+        <span aria-hidden="true">·</span>
+        <span id="vm-power-label">Encendida</span>
+        <span aria-hidden="true">·</span>
+        <span class="tabular">256 MB RAM</span>
+        <span aria-hidden="true">·</span>
         <span id="cwd" class="mono">/</span>
         <span aria-hidden="true">·</span>
         <span id="counts" class="tabular">0 archivos · 0 directorios</span>
@@ -31,52 +37,157 @@
 
       <div class="topbar-actions">
         <button type="button" id="theme" class="btn-secondary" aria-pressed="false">Tema claro</button>
-        <button type="button" id="reset" class="btn-primary" disabled>Reiniciar sesión</button>
+        <button type="button" id="reset" class="btn-primary" disabled>Reiniciar VM</button>
       </div>
     </header>
 
     <div class="workbench">
-      <main class="terminal-pane" aria-label="Consola interactiva">
-        <div class="pane-toolbar">
-          <div class="toolbar-left">
-            <label class="checkbox-control">
-              <input type="checkbox" id="remember">
-              <span>Recordar historial</span>
-            </label>
-            <span id="feedback" class="feedback-text" role="status" aria-live="polite"></span>
+      <main class="terminal-pane" aria-label="Consola de máquina virtual">
+        <div class="vm-tabs-bar">
+          <div class="tabs-group" role="tablist" aria-label="Consolas y vistas del sistema">
+            <button type="button" class="tab-btn is-active" role="tab" aria-selected="true" data-tab="tty1">TTY1</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tty2">TTY2</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="monitor">Monitor QEMU</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="processes">Procesos y servicios</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="dmesg">Kernel (dmesg)</button>
           </div>
 
-          <div class="toolbar-right">
-            <input type="search" id="log-filter" class="toolbar-search" placeholder="Filtrar salida..." aria-label="Filtrar líneas de salida">
+          <div class="vm-controls">
+            <button type="button" id="vm-pause" class="btn-ghost" disabled>Pausar VM</button>
+            <button type="button" id="vm-snapshot" class="btn-ghost" disabled>Guardar instantánea</button>
             <button type="button" id="export-fs" class="btn-ghost" disabled>Exportar JSON</button>
-            <button type="button" id="copy" class="btn-ghost" disabled>Copiar</button>
-            <button type="button" id="clear" class="btn-ghost" disabled>Limpiar</button>
+            <button type="button" id="import-fs" class="btn-ghost" disabled>Importar JSON</button>
+            <input type="file" id="import-file" accept=".json,application/json" hidden>
           </div>
         </div>
 
-        <div id="historial" class="terminal-log" role="log" aria-label="Historial de la terminal"></div>
+        <div id="view-console" class="console-view">
+          <div class="pane-toolbar">
+            <div class="toolbar-left">
+              <label class="checkbox-control">
+                <input type="checkbox" id="remember">
+                <span>Recordar historial</span>
+              </label>
+              <span id="feedback" class="feedback-text" role="status" aria-live="polite"></span>
+            </div>
 
-        <form class="prompt" autocomplete="off">
-          <label for="comando" id="prompt" class="prompt-label">guest@terminal:/ $</label>
-          <input type="text" id="comando" class="prompt-input" autocomplete="off" spellcheck="false" placeholder="Escribe un comando (ej. help, ls -la, cat /docs/guia.txt)" disabled>
-        </form>
-        <div id="completions" class="completions" hidden aria-live="polite"></div>
+            <div class="toolbar-right">
+              <input type="search" id="log-filter" class="toolbar-search" placeholder="Filtrar salida..." aria-label="Filtrar líneas de salida">
+              <button type="button" id="copy" class="btn-ghost" disabled>Copiar</button>
+              <button type="button" id="clear" class="btn-ghost" disabled>Limpiar</button>
+            </div>
+          </div>
+
+          <div id="historial" class="terminal-log" role="log" aria-label="Historial de la terminal"></div>
+
+          <section id="editor-panel" class="editor-panel" hidden aria-label="Editor de archivos integrado">
+            <div class="editor-header">
+              <div class="editor-title">
+                <span>Editor</span>
+                <span aria-hidden="true">·</span>
+                <span id="editor-path" class="mono"></span>
+              </div>
+              <div class="editor-actions">
+                <button type="button" id="editor-save" class="btn-primary">Guardar (Ctrl+S)</button>
+                <button type="button" id="editor-cancel" class="btn-ghost">Cerrar</button>
+              </div>
+            </div>
+            <textarea id="editor-textarea" class="editor-textarea" spellcheck="false" aria-label="Contenido del archivo"></textarea>
+          </section>
+
+          <form class="prompt" autocomplete="off">
+            <label for="comando" id="prompt" class="prompt-label">guest@wasm-vm:/ $</label>
+            <input type="text" id="comando" class="prompt-input" autocomplete="off" spellcheck="false" placeholder="Escribe un comando (ej. help, service nginx start, nano notas.txt, sh ~/proyectos/hola.sh)" disabled>
+          </form>
+          <div id="completions" class="completions" hidden aria-live="polite"></div>
+        </div>
+
+        <div id="view-processes" class="panel-view" hidden>
+          <div class="panel-section">
+            <div class="panel-header">
+              <h2>Servicios systemd virtuales</h2>
+              <span class="muted-meta">Control directo sobre demonios del sistema</span>
+            </div>
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Servicio</th>
+                  <th>Descripción</th>
+                  <th>Puerto</th>
+                  <th>PID</th>
+                  <th>Estado</th>
+                  <th class="align-right">Acción</th>
+                </tr>
+              </thead>
+              <tbody id="services-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="panel-section">
+            <div class="panel-header">
+              <h2>Tabla de procesos activos</h2>
+              <button type="button" id="refresh-ps" class="btn-inline">Actualizar</button>
+            </div>
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>PID</th>
+                  <th>Usuario</th>
+                  <th>Estado</th>
+                  <th class="align-right">CPU %</th>
+                  <th class="align-right">Mem (KB)</th>
+                  <th>Comando</th>
+                  <th class="align-right">Señal</th>
+                </tr>
+              </thead>
+              <tbody id="processes-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="view-dmesg" class="panel-view" hidden>
+          <div class="panel-section">
+            <div class="panel-header">
+              <h2>Registro del kernel (dmesg)</h2>
+              <button type="button" id="refresh-dmesg" class="btn-inline">Actualizar</button>
+            </div>
+            <pre id="dmesg-output" class="dmesg-pre"></pre>
+          </div>
+        </div>
       </main>
 
-      <aside class="inspector" aria-label="Inspector del sistema de archivos y comandos">
+      <aside class="inspector" aria-label="Inspector del sistema de archivos e instantáneas">
         <section class="inspector-section">
           <div class="section-header">
             <h2>Explorador</h2>
-            <button type="button" id="up-dir" class="btn-inline" title="Subir al directorio padre" disabled>Subir ..</button>
+            <div class="explorer-actions">
+              <button type="button" id="new-file-btn" class="btn-inline" disabled>+ Archivo</button>
+              <button type="button" id="up-dir" class="btn-inline" title="Subir al directorio padre" disabled>Subir ..</button>
+            </div>
+          </div>
+          <div id="new-file-row" class="new-file-row" hidden>
+            <input type="text" id="new-file-name" class="cmd-search new-file-input" placeholder="nombre.txt o carpeta/">
+            <button type="button" id="new-file-create" class="btn-inline">Crear</button>
           </div>
           <div id="explorer" class="explorer-list"></div>
           <div id="preview-box" class="preview-box" hidden>
             <div class="preview-header">
               <span id="preview-title" class="mono"></span>
-              <button type="button" id="preview-close" class="btn-inline">Cerrar</button>
+              <div class="preview-header-actions">
+                <button type="button" id="preview-edit" class="btn-inline">Editar</button>
+                <button type="button" id="preview-close" class="btn-inline">Cerrar</button>
+              </div>
             </div>
             <pre id="preview-content" class="preview-content"></pre>
           </div>
+        </section>
+
+        <section class="inspector-section">
+          <div class="section-header">
+            <h2>Instantáneas QEMU</h2>
+            <span id="snapshot-count" class="muted-meta tabular">0 guardadas</span>
+          </div>
+          <div id="snapshots-list" class="snapshots-list"></div>
         </section>
 
         <section class="inspector-section">
@@ -99,11 +210,11 @@
           <div class="mascot-frame">
             <img src="imgs/noc1.png" alt="Ilustración de Terminal-L0L" referrerpolicy="no-referrer" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
             <div class="mascot-fallback" style="display:none">
-              <span class="mono">WASM</span>
-              <span>Sistema local en memoria</span>
+              <span class="mono">QEMU-WASM</span>
+              <span>Estación virtual en memoria</span>
             </div>
           </div>
-          <p class="storage-note">Los archivos son temporales en memoria; usa «Exportar JSON» para guardar una copia.</p>
+          <p class="storage-note">Los archivos y procesos viven en memoria durante la sesión; usa «Guardar instantánea» o «Exportar JSON» para conservar estados.</p>
         </section>
       </aside>
     </div>

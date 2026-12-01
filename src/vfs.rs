@@ -10,22 +10,25 @@ pub enum NodeKind {
 pub struct Node {
     pub kind: NodeKind,
     pub mode: u16,
+    pub owner: String,
     pub modified_tick: u64,
 }
 
 impl Node {
-    pub fn dir(mode: u16, tick: u64) -> Self {
+    pub fn dir(mode: u16, owner: &str, tick: u64) -> Self {
         Self {
             kind: NodeKind::Dir,
             mode,
+            owner: owner.to_string(),
             modified_tick: tick,
         }
     }
 
-    pub fn file(content: impl Into<String>, mode: u16, tick: u64) -> Self {
+    pub fn file(content: impl Into<String>, mode: u16, owner: &str, tick: u64) -> Self {
         Self {
             kind: NodeKind::File(content.into()),
             mode,
+            owner: owner.to_string(),
             modified_tick: tick,
         }
     }
@@ -70,44 +73,118 @@ impl Default for Vfs {
 impl Vfs {
     pub fn new() -> Self {
         let mut nodes = BTreeMap::new();
-        nodes.insert("/".into(), Node::dir(0o755, 1));
-        nodes.insert("/docs".into(), Node::dir(0o755, 1));
-        nodes.insert("/etc".into(), Node::dir(0o755, 1));
-        nodes.insert("/home".into(), Node::dir(0o755, 1));
-        nodes.insert("/home/guest".into(), Node::dir(0o755, 1));
+        for dir in [
+            "/",
+            "/bin",
+            "/dev",
+            "/docs",
+            "/etc",
+            "/home",
+            "/home/guest",
+            "/home/guest/proyectos",
+            "/proc",
+            "/tmp",
+            "/var",
+            "/var/log",
+        ] {
+            let mode = if dir == "/tmp" { 0o777 } else { 0o755 };
+            let owner = if dir.starts_with("/home/guest") {
+                "guest"
+            } else {
+                "root"
+            };
+            nodes.insert(dir.into(), Node::dir(mode, owner, 1));
+        }
+
         nodes.insert(
             "/flag.txt".into(),
-            Node::file("FLAG{nocnoc_noc}", 0o644, 1),
+            Node::file("FLAG{nocnoc_noc}", 0o644, "root", 1),
         );
-        nodes.insert("/readme.txt".into(), Node::file("welcome :3", 0o644, 1));
+        nodes.insert(
+            "/readme.txt".into(),
+            Node::file("welcome :3", 0o644, "root", 1),
+        );
         nodes.insert(
             "/etc/hostname".into(),
-            Node::file("terminal-wasm", 0o644, 1),
+            Node::file("wasm-vm", 0o644, "root", 1),
+        );
+        nodes.insert(
+            "/etc/os-release".into(),
+            Node::file(
+                "NAME=\"WasmOS Linux\"\nVERSION=\"2.4 LTS (QEMU-WASM)\"\nID=wasmos\nPRETTY_NAME=\"WasmOS Linux 2.4 LTS\"\nKERNEL=\"6.8.0-wasm32\"\n",
+                0o644,
+                "root",
+                1,
+            ),
+        );
+        nodes.insert(
+            "/etc/passwd".into(),
+            Node::file(
+                "root:x:0:0:root:/root:/bin/wasm-sh\nguest:x:1000:1000:Guest User:/home/guest:/bin/wasm-sh\n",
+                0o644,
+                "root",
+                1,
+            ),
+        );
+        nodes.insert(
+            "/etc/hosts".into(),
+            Node::file(
+                "127.0.0.1   localhost wasm-vm\n10.0.2.2    gateway.qemu\n10.0.2.15   eth0.local\n",
+                0o644,
+                "root",
+                1,
+            ),
         );
         nodes.insert(
             "/etc/motd".into(),
             Node::file(
-                "Terminal-L0L · Entorno virtual POSIX en memoria.\nUsa 'help' para ver comandos o 'man <comando>' para consultar su manual.",
+                "WasmOS 2.4 LTS (QEMU-WASM Virtual Machine) · Kernel 6.8.0-wasm32\nEscribe 'help' para ver los comandos, 'man <cmd>' para ayuda o 'nano archivo' para editar.",
                 0o644,
+                "root",
                 1,
             ),
         );
         nodes.insert(
             "/docs/guia.txt".into(),
             Node::file(
-                "Guía rápida de Terminal-L0L\n1. Navegación: pwd, cd, ls -la, tree, find\n2. Archivos: mkdir -p, touch, cat, cp -r, mv, rm -r, chmod\n3. Texto y tuberías: echo, grep, head, tail, wc, sort, uniq, nl\n4. Redirecciones: comando > archivo (sobrescribir) | comando >> archivo (añadir)\n5. Encadenamiento: cmd1 ; cmd2 | cmd1 && cmd2 | cmd1 || cmd2",
+                "Guía del sistema WasmOS\n1. Sistema y VM: uname -a, dmesg, ps aux, free -h, df -h, systemctl status\n2. Red y servicios: ping localhost, ss, service nginx start, curl http://localhost\n3. Archivos y scripts: ls -la, tree, find, nano script.sh, sh script.sh\n4. Tuberías y filtros: cat, grep, head, tail, wc, sort, uniq, nl, cut, tr, tee, base64\n5. Privilegios y sesiones: id, sudo <cmd>, su root, env, export, alias",
                 0o644,
+                "root",
                 1,
             ),
         );
         nodes.insert(
             "/home/guest/notas.txt".into(),
             Node::file(
-                "Notas de sesión\n- Los archivos viven en memoria durante la sesión.\n- Puedes usar Tab para autocompletar comandos y rutas.\n- Exporta tu sistema de archivos en JSON desde la barra superior.",
+                "Notas de la máquina virtual\n- Usa las pestañas TTY1 / TTY2 para abrir múltiples consolas sobre el mismo disco virtual.\n- Usa QEMU Monitor para guardar instantáneas (savevm), restaurarlas (loadvm) o inspeccionar hardware.\n- Puedes iniciar nginx o postgresql con 'service nginx start' y probarlos con 'curl http://localhost'.",
                 0o644,
+                "guest",
                 1,
             ),
         );
+        nodes.insert(
+            "/home/guest/proyectos/hola.sh".into(),
+            Node::file(
+                "#!/bin/wasm-sh\necho \"Iniciando diagnóstico de $HOSTNAME...\"\nuname -a\ndf -h\nps aux | wc -l\n",
+                0o755,
+                "guest",
+                1,
+            ),
+        );
+        nodes.insert(
+            "/dev/null".into(),
+            Node::file("", 0o666, "root", 1),
+        );
+        nodes.insert(
+            "/var/log/syslog".into(),
+            Node::file(
+                "[boot] systemd[1]: Reached target Multi-User System.\n[boot] sshd[108]: Server listening on 0.0.0.0 port 22.\n",
+                0o644,
+                "root",
+                1,
+            ),
+        );
+
         Self { nodes, tick: 2 }
     }
 
@@ -178,11 +255,22 @@ impl Vfs {
             .collect()
     }
 
-    pub fn write_file(&mut self, path: String, content: String, append: bool) -> Result<(), String> {
+    pub fn write_file(
+        &mut self,
+        path: String,
+        content: String,
+        append: bool,
+        owner: &str,
+    ) -> Result<(), String> {
+        if path == "/dev/null" {
+            return Ok(());
+        }
         if let Some(node) = self.nodes.get(&path) {
             if node.is_dir() {
                 return Err(format!("Es un directorio: {path}"));
             }
+        } else {
+            self.require_dir(parent_of(&path))?;
         }
         let tick = self.next_tick();
         match self.nodes.get_mut(&path) {
@@ -197,34 +285,42 @@ impl Vfs {
                 }
             }
             None => {
-                self.nodes.insert(path, Node::file(content, 0o644, tick));
+                self.nodes
+                    .insert(path, Node::file(content, 0o644, owner, tick));
             }
         }
         Ok(())
     }
 
-    pub fn touch_file(&mut self, path: String) -> Result<(), String> {
+    pub fn touch_file(&mut self, path: String, owner: &str) -> Result<(), String> {
         let tick = self.next_tick();
         if let Some(node) = self.nodes.get_mut(&path) {
             node.modified_tick = tick;
             return Ok(());
         }
-        self.nodes.insert(path, Node::file(String::new(), 0o644, tick));
+        self.nodes
+            .insert(path, Node::file(String::new(), 0o644, owner, tick));
         Ok(())
     }
 
-    pub fn mkdir_single(&mut self, path: String) -> Result<(), String> {
+    pub fn mkdir_single(&mut self, path: String, owner: &str) -> Result<(), String> {
         if self.nodes.contains_key(&path) {
             return Err(format!("Ya existe: {path}"));
         }
         let parent = parent_of(&path);
         self.require_dir(parent)?;
         let tick = self.next_tick();
-        self.nodes.insert(path, Node::dir(0o755, tick));
+        self.nodes.insert(path, Node::dir(0o755, owner, tick));
         Ok(())
     }
 
-    pub fn mkdir_p(&mut self, cwd: &str, home: &str, raw_path: &str) -> Result<(), String> {
+    pub fn mkdir_p(
+        &mut self,
+        cwd: &str,
+        home: &str,
+        raw_path: &str,
+        owner: &str,
+    ) -> Result<(), String> {
         if raw_path.is_empty() {
             return Err("La ruta está vacía".into());
         }
@@ -260,7 +356,8 @@ impl Vfs {
                         }
                     } else {
                         let tick = self.next_tick();
-                        self.nodes.insert(current.clone(), Node::dir(0o755, tick));
+                        self.nodes
+                            .insert(current.clone(), Node::dir(0o755, owner, tick));
                     }
                 }
             }
@@ -324,7 +421,9 @@ impl Vfs {
                 return Err(format!("Omitiendo directorio '{src}' (usa -r)"));
             }
             if final_dst == src || final_dst.starts_with(&format!("{src}/")) {
-                return Err(format!("No se puede copiar un directorio dentro de sí mismo: {src}"));
+                return Err(format!(
+                    "No se puede copiar un directorio dentro de sí mismo: {src}"
+                ));
             }
             let prefix = if src == "/" {
                 "/".to_string()

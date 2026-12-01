@@ -5,12 +5,17 @@ const log = el('historial');
 const state = {
   Session: null,
   session: null,
+  activeTab: 'tty1',
+  paused: false,
+  snapshotSeq: 1,
+  previewPath: '',
+  editorPath: '',
   history: [],
   cursor: 0,
   draft: '',
-  names: [],
   catalog: [],
   engineLabel: 'JS',
+  ttyLogs: { tty1: [], tty2: [], monitor: [] },
 };
 
 const uiCommands = ['clear', 'reset'];
@@ -75,15 +80,45 @@ function formatBytes(bytes) {
   return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
-function print(text, kind) {
-  const follow = log.scrollHeight - log.clientHeight - log.scrollTop < 40;
-  const line = document.createElement('div');
-  line.className = `line ${kind}`;
-  line.textContent = text;
-  log.append(line);
+function currentLogBucket() {
+  if (state.activeTab === 'tty2') return 'tty2';
+  if (state.activeTab === 'monitor') return 'monitor';
+  return 'tty1';
+}
+
+function renderActiveLog() {
+  const bucket = currentLogBucket();
+  const entries = state.ttyLogs[bucket];
+  const fragment = document.createDocumentFragment();
+  for (const item of entries) {
+    const line = document.createElement('div');
+    line.className = `line ${item.kind}`;
+    line.textContent = item.text;
+    fragment.append(line);
+  }
+  log.replaceChildren(fragment);
   applyLogFilter();
-  if (follow) log.scrollTop = log.scrollHeight;
-  el('copy').disabled = false;
+  log.scrollTop = log.scrollHeight;
+  el('copy').disabled = entries.length === 0;
+}
+
+function printTo(bucket, text, kind) {
+  state.ttyLogs[bucket].push({ text, kind });
+  if (state.ttyLogs[bucket].length > 500) state.ttyLogs[bucket].shift();
+  if (currentLogBucket() === bucket) {
+    const follow = log.scrollHeight - log.clientHeight - log.scrollTop < 48;
+    const line = document.createElement('div');
+    line.className = `line ${kind}`;
+    line.textContent = text;
+    log.append(line);
+    applyLogFilter();
+    if (follow) log.scrollTop = log.scrollHeight;
+    el('copy').disabled = false;
+  }
+}
+
+function print(text, kind) {
+  printTo(currentLogBucket(), text, kind);
 }
 
 function applyLogFilter() {
@@ -118,6 +153,21 @@ function showCompletions(items) {
   box.hidden = false;
 }
 
+function updatePromptLabel() {
+  if (!state.session) return;
+  if (state.activeTab === 'monitor') {
+    el('prompt').textContent = 'qemu>';
+    input.placeholder = 'Comando del monitor QEMU (ej. info status, info mem, savevm base, system_reset)';
+    return;
+  }
+  const user = state.session.current_user();
+  const host = state.session.hostname();
+  const cwd = state.session.cwd();
+  const sigil = user === 'root' ? '#' : '$';
+  el('prompt').textContent = `${user}@${host}:${cwd} ${sigil}`;
+  input.placeholder = 'Escribe un comando (ej. help, service nginx start, nano notas.txt, sh ~/proyectos/hola.sh)';
+}
+
 function renderExplorer(cwd) {
   const explorer = el('explorer');
   if (!explorer || !state.session) return;
@@ -147,7 +197,7 @@ function renderExplorer(cwd) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `explorer-item ${entry.isDir ? 'is-dir' : 'is-file'}`;
-    btn.title = `${entry.mode} · ${entry.path}`;
+    btn.title = `${entry.mode} · ${entry.owner} · ${entry.path}`;
 
     const nameSpan = document.createElement('span');
     nameSpan.className = 'explorer-name';
@@ -177,6 +227,7 @@ function quoteArg(arg) {
 }
 
 function openPreview(path) {
+  state.previewPath = path;
   const content = state.session.preview_file(path);
   el('preview-title').textContent = path;
   el('preview-content').textContent = content || '(archivo vacío)';
@@ -185,6 +236,11 @@ function openPreview(path) {
 
 el('preview-close').onclick = () => {
   el('preview-box').hidden = true;
+  state.previewPath = '';
+};
+
+el('preview-edit').onclick = () => {
+  if (state.previewPath) openEditor(state.previewPath);
 };
 
 el('up-dir').onclick = () => {
@@ -192,20 +248,259 @@ el('up-dir').onclick = () => {
   input.focus();
 };
 
+el('new-file-btn').onclick = () => {
+  const row = el('new-file-row');
+  row.hidden = !row.hidden;
+  if (!row.hidden) el('new-file-name').focus();
+};
+
+function createFromExplorer() {
+  const raw = el('new-file-name').value.trim();
+  if (!raw || !state.session) return;
+  if (raw.endsWith('/')) {
+    runCommandLine(`mkdir -p ${quoteArg(raw.slice(0, -1))}`);
+  } else {
+    runCommandLine(`touch ${quoteArg(raw)}`);
+  }
+  el('new-file-name').value = '';
+  el('new-file-row').hidden = true;
+  input.focus();
+}
+
+el('new-file-create').onclick = createFromExplorer;
+el('new-file-name').onkeydown = event => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    createFromExplorer();
+  }
+};
+
+function openEditor(path) {
+  state.editorPath = path;
+  el('editor-path').textContent = path;
+  el('editor-textarea').value = state.session.preview_file(path);
+  el('editor-panel').hidden = false;
+  el('editor-textarea').focus();
+}
+
+function closeEditor() {
+  el('editor-panel').hidden = true;
+  state.editorPath = '';
+  input.focus();
+}
+
+function saveEditor() {
+  if (!state.editorPath || !state.session) return;
+  const ok = state.session.write_file_direct(state.editorPath, el('editor-textarea').value);
+  if (ok) {
+    feedback(`Archivo guardado: ${state.editorPath}`);
+    if (state.previewPath === state.editorPath) openPreview(state.editorPath);
+    refresh('editor');
+  } else {
+    feedback('No se pudo guardar el archivo.');
+  }
+}
+
+el('editor-save').onclick = saveEditor;
+el('editor-cancel').onclick = closeEditor;
+el('editor-textarea').onkeydown = event => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+    event.preventDefault();
+    saveEditor();
+  }
+};
+
+function renderSnapshots() {
+  const box = el('snapshots-list');
+  if (!box || !state.session) return;
+  let snaps = [];
+  try {
+    snaps = JSON.parse(state.session.snapshots_json());
+  } catch {
+    snaps = [];
+  }
+  el('snapshot-count').textContent = `${snaps.length} guardadas`;
+
+  if (snaps.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'muted-meta';
+    empty.textContent = 'Sin instantáneas. Usa «Guardar instantánea» o savevm.';
+    box.replaceChildren(empty);
+    return;
+  }
+
+  const rows = snaps.map(snap => {
+    const row = document.createElement('div');
+    row.className = 'snapshot-row';
+
+    const label = document.createElement('span');
+    label.className = 'mono';
+    label.textContent = `${snap.name} (${snap.entries})`;
+
+    const actions = document.createElement('div');
+    actions.className = 'snapshot-actions';
+
+    const loadBtn = document.createElement('button');
+    loadBtn.type = 'button';
+    loadBtn.className = 'btn-inline';
+    loadBtn.textContent = 'Restaurar';
+    loadBtn.onclick = () => {
+      if (state.session.load_snapshot(snap.name)) {
+        print(`Instantánea '${snap.name}' restaurada.`, 'notice');
+        refresh('loadvm');
+        feedback(`Estado '${snap.name}' restaurado.`);
+      }
+    };
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'btn-inline';
+    delBtn.textContent = 'Eliminar';
+    delBtn.onclick = () => {
+      state.session.delete_snapshot(snap.name);
+      renderSnapshots();
+    };
+
+    actions.append(loadBtn, delBtn);
+    row.append(label, actions);
+    return row;
+  });
+
+  box.replaceChildren(...rows);
+}
+
+function renderProcessesAndServices() {
+  if (!state.session) return;
+  const svcTbody = el('services-tbody');
+  const procTbody = el('processes-tbody');
+  if (!svcTbody || !procTbody) return;
+
+  let services = [];
+  let processes = [];
+  try {
+    services = JSON.parse(state.session.services_json());
+    processes = JSON.parse(state.session.ps_json());
+  } catch {
+    return;
+  }
+
+  svcTbody.replaceChildren(
+    ...services.map(svc => {
+      const tr = document.createElement('tr');
+      const tdName = document.createElement('td');
+      tdName.className = 'mono';
+      tdName.textContent = svc.name;
+
+      const tdDesc = document.createElement('td');
+      tdDesc.textContent = svc.description;
+
+      const tdPort = document.createElement('td');
+      tdPort.className = 'tabular';
+      tdPort.textContent = svc.port ? `:${svc.port}` : '—';
+
+      const tdPid = document.createElement('td');
+      tdPid.className = 'tabular';
+      tdPid.textContent = svc.pid ?? '—';
+
+      const tdState = document.createElement('td');
+      tdState.className = svc.active ? 'state-active' : 'state-inactive';
+      tdState.textContent = svc.active ? 'Activo' : 'Detenido';
+
+      const tdAction = document.createElement('td');
+      tdAction.className = 'align-right';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-inline';
+      btn.textContent = svc.active ? 'Detener' : 'Iniciar';
+      btn.onclick = () => {
+        const msg = state.session.toggle_service(svc.name, svc.active ? 'stop' : 'start');
+        feedback(msg);
+        refresh('service');
+      };
+      tdAction.append(btn);
+
+      tr.append(tdName, tdDesc, tdPort, tdPid, tdState, tdAction);
+      return tr;
+    })
+  );
+
+  procTbody.replaceChildren(
+    ...processes.map(proc => {
+      const tr = document.createElement('tr');
+
+      const tdPid = document.createElement('td');
+      tdPid.className = 'tabular';
+      tdPid.textContent = proc.pid;
+
+      const tdUser = document.createElement('td');
+      tdUser.className = 'mono';
+      tdUser.textContent = proc.user;
+
+      const tdStat = document.createElement('td');
+      tdStat.className = 'mono';
+      tdStat.textContent = proc.stat;
+
+      const tdCpu = document.createElement('td');
+      tdCpu.className = 'tabular align-right';
+      tdCpu.textContent = proc.cpu;
+
+      const tdMem = document.createElement('td');
+      tdMem.className = 'tabular align-right';
+      tdMem.textContent = proc.memKb;
+
+      const tdCmd = document.createElement('td');
+      tdCmd.className = 'mono';
+      tdCmd.textContent = proc.command;
+
+      const tdSignal = document.createElement('td');
+      tdSignal.className = 'align-right';
+      if (!proc.protected) {
+        const killBtn = document.createElement('button');
+        killBtn.type = 'button';
+        killBtn.className = 'btn-inline';
+        killBtn.textContent = 'kill';
+        killBtn.onclick = () => {
+          state.session.execute(`kill ${proc.pid}`);
+          feedback(`Proceso ${proc.pid} terminado.`);
+          refresh('kill');
+        };
+        tdSignal.append(killBtn);
+      } else {
+        const span = document.createElement('span');
+        span.className = 'muted-meta';
+        span.textContent = 'Sistema';
+        tdSignal.append(span);
+      }
+
+      tr.append(tdPid, tdUser, tdStat, tdCpu, tdMem, tdCmd, tdSignal);
+      return tr;
+    })
+  );
+}
+
+function renderDmesg() {
+  if (!state.session) return;
+  el('dmesg-output').textContent = state.session.dmesg_text();
+}
+
 function refresh(action) {
+  if (!state.session) return;
   const cwd = state.session.cwd();
-  const user = state.session.execute('whoami') || 'guest';
-  el('prompt').textContent = `${user}@terminal:${cwd} $`;
+  updatePromptLabel();
   el('cwd').textContent = cwd;
   el('counts').textContent = `${state.session.file_count()} archivos · ${state.session.dir_count()} directorios`;
   el('bytes').textContent = formatBytes(state.session.total_bytes());
   el('exit-code').textContent = `Salida ${state.session.last_exit_code()}`;
   el('last').textContent = action;
-  el('tree').textContent = state.session.execute('tree /');
+  el('tree').textContent = state.session.execute('tree -L 2 /');
   renderExplorer(cwd);
+  renderSnapshots();
+  renderProcessesAndServices();
+  renderDmesg();
 }
 
 function clearLog() {
+  state.ttyLogs[currentLogBucket()] = [];
   log.replaceChildren();
   el('copy').disabled = true;
   el('last').textContent = 'clear';
@@ -219,23 +514,90 @@ function resetLine() {
   hideCompletions();
 }
 
+function printBootBanner(bucket) {
+  const bootLines = state.session.dmesg_text().split('\n').slice(0, 4).join('\n');
+  printTo(bucket, bootLines, 'notice');
+  const motd = state.session.preview_file('/etc/motd');
+  if (motd) printTo(bucket, motd, 'notice');
+}
+
 function startSession() {
   const previous = state.session;
   state.session = new state.Session();
   previous?.free?.();
+  state.paused = false;
+  state.snapshotSeq = 1;
+  state.ttyLogs = { tty1: [], tty2: [], monitor: [] };
+  el('vm-power-label').textContent = 'Encendida';
+  el('vm-pause').textContent = 'Pausar VM';
+  input.disabled = false;
   resetLine();
   el('preview-box').hidden = true;
-  log.replaceChildren();
-  const motd = state.session.preview_file('/etc/motd');
-  if (motd) print(motd, 'notice');
-  refresh(previous ? 'reset' : 'inicio');
+  el('editor-panel').hidden = true;
+  printBootBanner('tty1');
+  printTo('tty2', 'WasmOS TTY2 lista. Comparte el disco virtual, procesos y servicios con TTY1.', 'notice');
+  printTo('monitor', "QEMU-WASM Monitor activo. Escribe 'help' para inspeccionar hardware o gestionar instantáneas (savevm/loadvm).", 'notice');
+  renderActiveLog();
+  refresh(previous ? 'reboot' : 'inicio');
 }
 
 function resetSession() {
   startSession();
-  feedback('Sesión reiniciada.');
-  input.focus();
+  feedback('Máquina virtual reiniciada.');
+  if (state.activeTab === 'tty1' || state.activeTab === 'tty2' || state.activeTab === 'monitor') {
+    input.focus();
+  }
 }
+
+function switchTab(tabName) {
+  state.activeTab = tabName;
+  for (const btn of document.querySelectorAll('.tab-btn')) {
+    const active = btn.dataset.tab === tabName;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-selected', String(active));
+  }
+  const isConsole = tabName === 'tty1' || tabName === 'tty2' || tabName === 'monitor';
+  el('view-console').hidden = !isConsole;
+  el('view-processes').hidden = tabName !== 'processes';
+  el('view-dmesg').hidden = tabName !== 'dmesg';
+
+  if (isConsole) {
+    renderActiveLog();
+    updatePromptLabel();
+    if (!state.paused) input.focus();
+  } else if (tabName === 'processes') {
+    renderProcessesAndServices();
+  } else if (tabName === 'dmesg') {
+    renderDmesg();
+  }
+}
+
+for (const btn of document.querySelectorAll('.tab-btn')) {
+  btn.onclick = () => switchTab(btn.dataset.tab);
+}
+
+el('vm-pause').onclick = () => {
+  if (!state.session) return;
+  state.paused = !state.paused;
+  input.disabled = state.paused;
+  el('vm-pause').textContent = state.paused ? 'Reanudar VM' : 'Pausar VM';
+  el('vm-power-label').textContent = state.paused ? 'Pausada' : 'Encendida';
+  feedback(state.paused ? 'Máquina virtual pausada.' : 'Máquina virtual reanudada.');
+  if (!state.paused) input.focus();
+};
+
+el('vm-snapshot').onclick = () => {
+  if (!state.session) return;
+  const name = `snap-${state.snapshotSeq}`;
+  state.snapshotSeq += 1;
+  state.session.save_snapshot(name);
+  renderSnapshots();
+  renderDmesg();
+  feedback(`Instantánea '${name}' guardada.`);
+};
+
+el('refresh-ps').onclick = renderProcessesAndServices;
+el('refresh-dmesg').onclick = renderDmesg;
 
 function renderCommands(filter = '') {
   const q = filter.trim().toLowerCase();
@@ -247,8 +609,9 @@ function renderCommands(filter = '') {
     button.type = 'button';
     button.className = 'cmd-btn';
     button.textContent = item.name;
-    button.title = `${item.usage} — ${item.description} (clic para insertar)`;
+    button.title = `${item.usage} — ${item.description}`;
     button.onclick = () => {
+      if (state.activeTab !== 'tty1' && state.activeTab !== 'tty2') switchTab('tty1');
       const needsArg = item.usage.includes(' ');
       input.value = item.name + (needsArg ? ' ' : '');
       input.focus();
@@ -264,7 +627,6 @@ function prepareCommands() {
   } catch {
     state.catalog = [];
   }
-  state.names = state.catalog.map(c => c.name).concat(uiCommands);
   renderCommands();
 }
 
@@ -274,7 +636,7 @@ el('cmd-filter').oninput = event => {
 
 function runCommandLine(rawCommand) {
   const command = rawCommand.trim();
-  if (!command || !state.session) return;
+  if (!command || !state.session || state.paused) return;
 
   state.history.push(command);
   if (state.history.length > 200) state.history.shift();
@@ -287,6 +649,19 @@ function runCommandLine(rawCommand) {
 
   try {
     print(`${el('prompt').textContent} ${command}`, 'command');
+
+    if (state.activeTab === 'monitor') {
+      const out = state.session.execute_monitor(command);
+      const failed = state.session.failed();
+      if (out) print(failed ? `Error: ${out}` : out, failed ? 'error' : 'output');
+      if (state.session.take_pending_reboot()) {
+        resetSession();
+        return;
+      }
+      refresh('qemu');
+      return;
+    }
+
     const output = state.session.execute(command);
     const failed = state.session.failed();
     const code = state.session.last_exit_code();
@@ -295,12 +670,25 @@ function runCommandLine(rawCommand) {
     } else if (failed) {
       print(`Error [${code}]`, 'error');
     }
+
     if (command === 'help') {
-      print('Comandos de interfaz: clear · reset | Atajos: Tab (autocompletar), Ctrl+L (limpiar), ↑/↓ (historial)', 'notice');
+      print('Atajos: Tab (autocompletar), Ctrl+L (limpiar), Ctrl+U (borrar línea), ↑/↓ (historial) | Usa nano <archivo> para editar', 'notice');
     }
+
+    const editorTarget = state.session.take_pending_editor?.();
+    if (editorTarget) {
+      openEditor(editorTarget);
+    }
+
+    if (state.session.take_pending_reboot?.()) {
+      startSession();
+      feedback('Máquina virtual reiniciada.');
+      return;
+    }
+
     refresh(command.split(/\s+/)[0]);
   } catch (error) {
-    print('Error interno al ejecutar el comando. Reinicia la sesión para continuar.', 'error');
+    print('Error interno al ejecutar el comando. Reinicia la VM para continuar.', 'error');
     console.error(error);
   }
 }
@@ -332,14 +720,30 @@ el('export-fs').onclick = () => {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'terminal-l0l-fs.json';
+  a.download = 'wasm-vm-fs.json';
   a.click();
   URL.revokeObjectURL(url);
   feedback('Sistema de archivos exportado en JSON.');
 };
 
+el('import-fs').onclick = () => el('import-file').click();
+el('import-file').onchange = async event => {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (!file || !state.session) return;
+  try {
+    const text = await file.text();
+    state.session.import_snapshot_json(text);
+    print(`Sistema de archivos importado desde ${file.name}.`, 'notice');
+    refresh('import');
+    feedback('Sistema de archivos importado.');
+  } catch {
+    feedback('Archivo JSON inválido.');
+  }
+};
+
 log.addEventListener('click', () => {
-  if (!window.getSelection()?.toString()) {
+  if (!window.getSelection()?.toString() && !state.paused) {
     input.focus();
   }
 });
@@ -349,9 +753,7 @@ input.form.onsubmit = event => {
   runCommandLine(input.value);
 };
 
-input.oninput = () => {
-  hideCompletions();
-};
+input.oninput = () => hideCompletions();
 
 input.onkeydown = event => {
   if (event.isComposing) return;
@@ -372,7 +774,7 @@ input.onkeydown = event => {
     event.preventDefault();
     print(`${el('prompt').textContent} ${input.value} ^C`, 'notice');
     resetLine();
-  } else if (key === 'tab' && !event.shiftKey && state.session) {
+  } else if (key === 'tab' && !event.shiftKey && state.session && state.activeTab !== 'monitor') {
     event.preventDefault();
     const beforeCursor = input.value.slice(0, input.selectionStart);
     const rawMatches = state.session.complete(beforeCursor);
@@ -426,16 +828,15 @@ try {
   el('runtime-mode').textContent = state.engineLabel;
   startSession();
   prepareCommands();
-  input.disabled = false;
-  el('clear').disabled = false;
-  el('reset').disabled = false;
-  el('export-fs').disabled = false;
+  for (const id of ['clear', 'reset', 'export-fs', 'import-fs', 'vm-pause', 'vm-snapshot', 'new-file-btn']) {
+    if (el(id)) el(id).disabled = false;
+  }
   if (document.activeElement === document.body) {
     input.focus({ preventScroll: true });
   }
 } catch (error) {
   el('runtime-mode').textContent = 'Error de carga';
-  print('Error: No se pudo iniciar el motor de terminal.', 'error');
+  print('Error: No se pudo iniciar el motor de máquina virtual.', 'error');
   console.error(error);
 }
 
