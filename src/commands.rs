@@ -1,7 +1,7 @@
 use crate::parser::{parse_pipeline, split_chain, Pipeline, RawChainItem, Separator, SimpleCommand};
 use crate::reversing::{
-    find_cyclic_offset, format_checksec, format_objdump, format_readelf, format_rop_gadgets,
-    format_strings, format_xxd, generate_cyclic, parse_elf_profile,
+    find_cyclic_offset, format_checksec, format_file_info, format_objdump, format_readelf,
+    format_rop_gadgets, format_strings, format_xxd, generate_cyclic, parse_elf_profile,
 };
 use crate::vfs::{file_name, glob_match, parent_of, NodeKind, Vfs};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,17 +39,23 @@ pub const COMMAND_LIST: &[(&str, &str, &str)] = &[
     ("tr", "tr <origen> <destino>", "Sustituye caracteres de la entrada estándar"),
     ("base64", "base64 [-d] [archivo]", "Codifica o decodifica en Base64"),
     ("cksum", "cksum [archivo]", "Calcula suma de verificación del contenido"),
+    ("file", "file <ruta...>", "Identifica el tipo de archivo y cabecera ELF"),
     ("checksec", "checksec <binario>", "Analiza mitigaciones ELF (RELRO, Canary, NX, PIE, CET)"),
-    ("readelf", "readelf [-h|-S|-s] <binario>", "Inspecciona cabeceras, secciones y símbolos ELF"),
+    ("readelf", "readelf [-h|-l|-S|-s|-a] <binario>", "Inspecciona cabeceras, segmentos, secciones y símbolos ELF"),
     ("objdump", "objdump [-d] <binario>", "Desensambla la sección .text del binario"),
     ("strings", "strings [-n N] <archivo>", "Extrae cadenas ASCII imprimibles del archivo"),
     ("xxd", "xxd [archivo]", "Volcado hexadecimal y ASCII byte a byte"),
     ("ropgadget", "ropgadget <binario>", "Busca gadgets ROP ejecutables en .text"),
     ("cyclic", "cyclic <N> | cyclic -l <patron>", "Genera patrón De Bruijn o calcula offset"),
-    ("gdb", "gdb <binario> [vmmap|regs|stack|disass]", "Depurador PWN estilo pwndbg"),
-    ("pwn", "pwn <binario> <payload>", "Ejecuta binario vulnerable contra payload de exploit"),
+    ("gdb", "gdb <binario> [vmmap|regs|stack|heap|disass]", "Depurador binario estilo pwndbg"),
+    ("pwn", "pwn <binario> <entrada>", "Ejecuta binario de laboratorio con entrada controlada"),
     ("strace", "strace <comando...>", "Traza llamadas al sistema emitidas por un comando"),
     ("ebpf", "ebpf <list|stat|attach|detach>", "Inspecciona sondas eBPF del kernel en vivo"),
+    ("lsmod", "lsmod", "Lista los módulos cargados en el kernel"),
+    ("modinfo", "modinfo <modulo|ruta.ko>", "Muestra metadatos de un módulo del kernel"),
+    ("insmod", "insmod <ruta.ko>", "Carga un módulo .ko en el kernel virtual"),
+    ("rmmod", "rmmod <modulo>", "Descarga un módulo cargado del kernel"),
+    ("capsh", "capsh", "Muestra capacidades POSIX del proceso actual"),
     ("sysctl", "sysctl [-a | clave | clave=valor]", "Lee o ajusta parámetros del kernel (ASLR, etc.)"),
     ("seccomp", "seccomp", "Muestra perfil de filtrado de syscalls Seccomp-BPF"),
     ("lsm", "lsm", "Muestra módulos de seguridad del kernel (Landlock/BPF)"),
@@ -65,6 +71,10 @@ pub const COMMAND_LIST: &[(&str, &str, &str)] = &[
     ("dmesg", "dmesg", "Muestra el búfer de mensajes del kernel"),
     ("free", "free [-h]", "Muestra la memoria RAM virtual usada y disponible"),
     ("ss", "ss", "Muestra puertos TCP escuchando en la VM"),
+    ("machines", "machines", "Lista los nodos virtuales del laboratorio (10.0.2.0/24)"),
+    ("nmap", "nmap <host|subred>", "Escanea puertos y servicios en la red de laboratorio"),
+    ("nc", "nc <host> <puerto> [entrada]", "Conecta a un servicio TCP del laboratorio virtual"),
+    ("ssh", "ssh <usuario@host>", "Inicia sesión remota sobre un nodo del laboratorio"),
     ("ping", "ping [-c N] <host>", "Envía paquetes ICMP simulados a un host"),
     ("curl", "curl [-I] <url>", "Realiza peticiones HTTP contra servicios de la VM"),
     ("pkg", "pkg <list|install|remove> [paquete]", "Gestor de paquetes virtuales de WasmOS"),
@@ -115,6 +125,15 @@ pub struct EbpfProbe {
 }
 
 #[derive(Debug, Clone)]
+pub struct KernelModule {
+    pub name: String,
+    pub size: usize,
+    pub used_by: usize,
+    pub path: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct Snapshot {
     pub name: String,
     pub cwd: String,
@@ -123,6 +142,7 @@ pub struct Snapshot {
     pub aliases: BTreeMap<String, String>,
     pub services: Vec<Service>,
     pub processes: Vec<Process>,
+    pub modules: Vec<KernelModule>,
     pub next_pid: u32,
 }
 
@@ -136,6 +156,7 @@ pub struct ShellState {
     pub last_exit_code: i32,
     pub processes: Vec<Process>,
     pub services: Vec<Service>,
+    pub modules: Vec<KernelModule>,
     pub dmesg: Vec<String>,
     pub packages: BTreeSet<String>,
     pub snapshots: BTreeMap<String, Snapshot>,
@@ -269,6 +290,30 @@ impl ShellState {
             },
         ];
 
+        let modules = vec![
+            KernelModule {
+                name: "kvm_wasm".into(),
+                size: 98_304,
+                used_by: 1,
+                path: "(built-in)".into(),
+                description: "Hipervisor virtual QEMU-WASM Q35".into(),
+            },
+            KernelModule {
+                name: "ebpf_trace".into(),
+                size: 49_152,
+                used_by: 3,
+                path: "(built-in)".into(),
+                description: "Subsistema de trazado eBPF kprobe/xdp".into(),
+            },
+            KernelModule {
+                name: "landlock_lsm".into(),
+                size: 32_768,
+                used_by: 1,
+                path: "(built-in)".into(),
+                description: "Módulo de aislamiento Landlock LSM v5".into(),
+            },
+        ];
+
         let dmesg = Self::initial_boot_log();
         let packages = ["coreutils", "wasm-sh", "openssh", "nano", "curl", "gdb", "rustc"]
             .into_iter()
@@ -285,6 +330,7 @@ impl ShellState {
             last_exit_code: 0,
             processes,
             services,
+            modules,
             dmesg,
             packages,
             snapshots: BTreeMap::new(),
@@ -352,6 +398,7 @@ impl ShellState {
             aliases: self.aliases.clone(),
             services: self.services.clone(),
             processes: self.processes.clone(),
+            modules: self.modules.clone(),
             next_pid: self.next_pid,
         };
         self.snapshots.insert(name.to_string(), snap);
@@ -371,6 +418,7 @@ impl ShellState {
         self.aliases = snap.aliases;
         self.services = snap.services;
         self.processes = snap.processes;
+        self.modules = snap.modules;
         self.next_pid = snap.next_pid;
         self.log_kernel(&format!("qemu-vm: snapshot '{name}' restaurada"));
         Ok(())

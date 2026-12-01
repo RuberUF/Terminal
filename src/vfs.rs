@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 pub enum NodeKind {
     Dir,
     File(String),
+    Binary(Vec<u8>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,15 @@ impl Node {
         }
     }
 
+    pub fn binary(bytes: Vec<u8>, mode: u16, owner: &str, tick: u64) -> Self {
+        Self {
+            kind: NodeKind::Binary(bytes),
+            mode,
+            owner: owner.to_string(),
+            modified_tick: tick,
+        }
+    }
+
     pub fn is_dir(&self) -> bool {
         matches!(self.kind, NodeKind::Dir)
     }
@@ -41,6 +51,15 @@ impl Node {
         match &self.kind {
             NodeKind::Dir => 0,
             NodeKind::File(text) => text.len(),
+            NodeKind::Binary(bytes) => bytes.len(),
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match &self.kind {
+            NodeKind::Dir => &[],
+            NodeKind::File(text) => text.as_bytes(),
+            NodeKind::Binary(bytes) => bytes.as_slice(),
         }
     }
 
@@ -84,6 +103,7 @@ impl Vfs {
             "/home/guest/proyectos",
             "/opt",
             "/opt/ctf",
+            "/opt/kernel",
             "/proc",
             "/tmp",
             "/var",
@@ -104,7 +124,12 @@ impl Vfs {
         );
         nodes.insert(
             "/readme.txt".into(),
-            Node::file("welcome :3", 0o644, "root", 1),
+            Node::file(
+                "WasmOS 2.6 LTS — Estación de análisis binario, kernel y explotación CTF.\nDocumentación en /docs/guia.txt y objetivos en /opt/ctf/ y /opt/kernel/.",
+                0o644,
+                "root",
+                1,
+            ),
         );
         nodes.insert(
             "/etc/hostname".into(),
@@ -131,7 +156,7 @@ impl Vfs {
         nodes.insert(
             "/etc/hosts".into(),
             Node::file(
-                "127.0.0.1   localhost wasm-vm\n10.0.2.2    gateway.qemu\n10.0.2.15   eth0.local\n",
+                "127.0.0.1   localhost wasm-vm\n10.0.2.2    gateway.qemu\n10.0.2.15   eth0.local\n10.0.2.20   dc-node01.ctf\n10.0.2.30   kern-box02.ctf\n10.0.2.40   heap-srv03.ctf\n",
                 0o644,
                 "root",
                 1,
@@ -140,7 +165,7 @@ impl Vfs {
         nodes.insert(
             "/etc/motd".into(),
             Node::file(
-                "WasmOS 2.6 LTS (QEMU-WASM) · Kernel 6.12-ebpf · Reversing & PWN Lab\nComandos pro: checksec, readelf, objdump, ropgadget, cyclic, gdb, pwn, strace, ebpf, sysctl, cc, rustc, git",
+                "WasmOS 2.6 LTS (QEMU-WASM Q35) · Linux 6.12.0-wasm64-ebpf\nSubsistemas activos: ELF64/Reversing, Kernel/eBPF, LKM (/opt/kernel), Red CTF (10.0.2.0/24), Compilación.",
                 0o644,
                 "root",
                 1,
@@ -149,7 +174,7 @@ impl Vfs {
         nodes.insert(
             "/docs/guia.txt".into(),
             Node::file(
-                "Guía avanzada WasmOS\n1. Reversing & PWN: checksec, readelf -s, objdump -d, strings, xxd, ropgadget, cyclic, gdb, pwn\n2. Kernel & Tracing: dmesg, strace <cmd>, ebpf list|stat, sysctl -a, seccomp, lsm\n3. Desarrollo: cc vuln.c -fno-stack-protector -no-pie -o app, rustc main.rs, python3 -c \"...\", git init\n4. Sistema & Red: ps, kill, systemctl, ss, ping, curl, pkg, sh script.sh, nano archivo",
+                "Manual operativo WasmOS\n1. Análisis binario ELF: file, checksec, readelf [-h|-l|-S|-s], objdump -d, strings, xxd, ropgadget, cyclic, gdb, pwn\n2. Subida y evaluación de ELF reales: usa el botón 'Subir' del explorador o 'Subir ELF' en Reversing / PWN\n3. Kernel, LKM y trazado: dmesg, lsmod, insmod, rmmod, modinfo, capsh, strace, ebpf, sysctl, seccomp, lsm, cat /proc/kallsyms\n4. Red y nodos CTF: machines, nmap 10.0.2.0/24, nc <ip> <puerto> [payload], ssh <user>@<host>, ss, ping, curl\n5. Compilación y control: cc, rustc, python3, git, sh, nano",
                 0o644,
                 "root",
                 1,
@@ -158,7 +183,7 @@ impl Vfs {
         nodes.insert(
             "/home/guest/notas.txt".into(),
             Node::file(
-                "Retos en /opt/ctf:\n- /opt/ctf/vuln_stack: Stack overflow clásico (offset 72 -> win @ 0x00401196). Prueba:\n  pwn /opt/ctf/vuln_stack A*72+0x00401196\n- /opt/ctf/heap_notes: Binario endurecido (PIE + Full RELRO + Canary + CET).\n- /opt/ctf/vault_rev: Crackme reversing (revisa strings y objdump -d).",
+                "Objetivos locales (/opt/ctf y /opt/kernel):\n- /opt/ctf/vuln_stack : Stack overflow x86-64 (offset 72 -> 0x00401196)\n- /opt/ctf/rop_gate   : Bypass NX mediante ROP chain (offset 40 -> pop rdi 0x40123b -> \"/bin/sh\" 0x402040 -> system 0x401090)\n- /opt/ctf/fmt_vault  : Format string (%11$p leak, %72c%11$n overwrite)\n- /opt/ctf/heap_notes : UAF / tcache poisoning glibc 2.40 (PIE + Full RELRO + Canary + CET)\n- /opt/ctf/vault_rev  : Verificación XOR 0x5a\n- /opt/kernel/kvuln.ko: Módulo de kernel LKM (sudo insmod /opt/kernel/kvuln.ko; sysctl kernel.kptr_restrict=0; cat /proc/kallsyms)",
                 0o644,
                 "guest",
                 1,
@@ -185,7 +210,7 @@ impl Vfs {
         nodes.insert(
             "/home/guest/proyectos/main.rs".into(),
             Node::file(
-                "fn main() {\n    println!(\"Compilado con rustc en WasmOS 2.6!\");\n}\n",
+                "fn main() {\n    println!(\"Compilado con rustc en WasmOS 2.6\");\n}\n",
                 0o644,
                 "guest",
                 1,
@@ -194,18 +219,36 @@ impl Vfs {
         nodes.insert(
             "/home/guest/proyectos/exploit.py".into(),
             Node::file(
-                "# Exploit Pwntools para /opt/ctf/vuln_stack\nprint('A'*72 + p64(0x00401196))\n",
+                "# Payload Pwntools para /opt/ctf/vuln_stack\nprint('A'*72 + p64(0x00401196))\n",
                 0o644,
                 "guest",
                 1,
             ),
         );
 
-        // ELF64 binary images (encoded compactly with ELF magic prefix for strings/xxd)
+        // ELF64 binary challenges
         nodes.insert(
             "/opt/ctf/vuln_stack".into(),
             Node::file(
-                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|PIE=0|NX=0|CANARY=0|RELRO=Partial|ENTRY=0x401050|WIN=0x00401196|BUF=72]gets\0puts\0system\0/bin/sh\0FLAG{stack_smashed_like_a_pro}\0",
+                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=stack|PIE=0|NX=0|CANARY=0|RELRO=Partial|ENTRY=0x401050|WIN=0x00401196|BUF=72]gets\0puts\0system\0/bin/sh\0FLAG{stack_smashed_like_a_pro}\0",
+                0o755,
+                "root",
+                1,
+            ),
+        );
+        nodes.insert(
+            "/opt/ctf/rop_gate".into(),
+            Node::file(
+                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=rop|PIE=0|NX=1|CANARY=0|RELRO=Partial|ENTRY=0x401050|BUF=40]read\0system\0/bin/sh\0FLAG{rop_chain_nx_bypass_defcon}\0",
+                0o755,
+                "root",
+                1,
+            ),
+        );
+        nodes.insert(
+            "/opt/ctf/fmt_vault".into(),
+            Node::file(
+                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=fmt|PIE=1|NX=1|CANARY=1|RELRO=Partial|ENTRY=0x1150]printf\0exit\0audit_log\0FLAG{fmt_string_arbitrary_write}\0",
                 0o755,
                 "root",
                 1,
@@ -214,7 +257,7 @@ impl Vfs {
         nodes.insert(
             "/opt/ctf/heap_notes".into(),
             Node::file(
-                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|PIE=1|NX=1|CANARY=1|RELRO=Full|CET=1|ENTRY=0x1140|HEAP=glibc-2.40-tcache]malloc\0free\0read\0tcache_entry_corrupted\0",
+                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=heap|PIE=1|NX=1|CANARY=1|RELRO=Full|CET=1|ENTRY=0x1140|HEAP=glibc-2.40-tcache]malloc\0free\0read\0tcache_entry_corrupted\0FLAG{glibc_tcache_uaf_mastered}\0",
                 0o755,
                 "root",
                 1,
@@ -223,8 +266,28 @@ impl Vfs {
         nodes.insert(
             "/opt/ctf/vault_rev".into(),
             Node::file(
-                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|PIE=1|NX=1|CANARY=1|RELRO=Full|ENTRY=0x10a0|KEY=0x5a]xor_verify\0Access Denied\0FLAG{rev_xor_0x5a_master}\0",
+                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=rev|PIE=1|NX=1|CANARY=1|RELRO=Full|ENTRY=0x10a0|KEY=0x5a]xor_verify\0Access Denied\0FLAG{rev_xor_0x5a_master}\0",
                 0o755,
+                "root",
+                1,
+            ),
+        );
+
+        // Kernel Loadable Modules (.ko)
+        nodes.insert(
+            "/opt/kernel/kvuln.ko".into(),
+            Node::file(
+                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=kernel|PIE=1|NX=1|CANARY=0|RELRO=Partial|ENTRY=0xffffffffc0001080]kvuln_ioctl\0commit_creds\0prepare_kernel_cred\0FLAG{ring0_kernel_lpe_defcon}\0",
+                0o644,
+                "root",
+                1,
+            ),
+        );
+        nodes.insert(
+            "/opt/kernel/ebpf_guard.ko".into(),
+            Node::file(
+                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|KIND=kmod_safe|PIE=1|NX=1|CANARY=1|RELRO=Full|CET=1|ENTRY=0xffffffffc0004000]ebpf_lsm_hook\0verifier_check\0",
+                0o644,
                 "root",
                 1,
             ),
@@ -256,7 +319,7 @@ impl Vfs {
     pub fn require_dir(&self, path: &str) -> Result<(), String> {
         match self.nodes.get(path).map(|n| &n.kind) {
             Some(NodeKind::Dir) => Ok(()),
-            Some(NodeKind::File(_)) => Err(format!("No es un directorio: {path}")),
+            Some(NodeKind::File(_) | NodeKind::Binary(_)) => Err(format!("No es un directorio: {path}")),
             None => Err(format!("No existe el directorio: {path}")),
         }
     }
@@ -341,6 +404,9 @@ impl Vfs {
                         *existing = content;
                     }
                     node.modified_tick = tick;
+                } else if !append {
+                    node.kind = NodeKind::File(content);
+                    node.modified_tick = tick;
                 }
             }
             None => {
@@ -348,6 +414,26 @@ impl Vfs {
                     .insert(path, Node::file(content, 0o644, owner, tick));
             }
         }
+        Ok(())
+    }
+
+    pub fn write_binary(
+        &mut self,
+        path: String,
+        bytes: Vec<u8>,
+        owner: &str,
+    ) -> Result<(), String> {
+        if let Some(node) = self.nodes.get(&path) {
+            if node.is_dir() {
+                return Err(format!("Es un directorio: {path}"));
+            }
+        } else {
+            self.require_dir(parent_of(&path))?;
+        }
+        let tick = this_next_tick(self);
+        let is_elf = bytes.starts_with(b"\x7fELF");
+        let mode = if is_elf { 0o755 } else { 0o644 };
+        self.nodes.insert(path, Node::binary(bytes, mode, owner, tick));
         Ok(())
     }
 
