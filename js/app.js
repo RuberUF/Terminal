@@ -15,6 +15,8 @@ const state = {
   draft: '',
   catalog: [],
   engineLabel: 'JS',
+  revMode: 'disass',
+  revBinary: '/opt/ctf/vuln_stack',
   ttyLogs: { tty1: [], tty2: [], monitor: [] },
 };
 
@@ -480,7 +482,91 @@ function renderProcessesAndServices() {
 
 function renderDmesg() {
   if (!state.session) return;
+  el('ebpf-output').textContent = state.session.execute('ebpf stat');
+  el('sysctl-output').textContent = state.session.execute('sysctl -a');
   el('dmesg-output').textContent = state.session.dmesg_text();
+}
+
+function renderChecksecBar(elf, aslrEnabled) {
+  const bar = el('rev-checksec-bar');
+  if (!bar) return;
+  if (!elf) {
+    bar.replaceChildren();
+    return;
+  }
+  const cells = [
+    { key: 'PIE', val: elf.pie ? 'Enabled' : 'No PIE', safe: elf.pie },
+    { key: 'Stack Canary', val: elf.canary ? 'Found' : 'No canary', safe: elf.canary },
+    { key: 'NX', val: elf.nx ? 'Enabled' : 'Disabled (RWX)', safe: elf.nx },
+    { key: 'RELRO', val: elf.relro || 'Partial', safe: elf.relro === 'Full' },
+    { key: 'ASLR (Kernel)', val: aslrEnabled ? 'ON (2)' : 'OFF (0)', safe: aslrEnabled },
+  ];
+  bar.replaceChildren(
+    ...cells.map(c => {
+      const box = document.createElement('div');
+      box.className = 'checksec-cell';
+      const k = document.createElement('span');
+      k.className = 'checksec-key';
+      k.textContent = c.key;
+      const v = document.createElement('span');
+      v.className = `checksec-val ${c.safe ? 'is-safe' : 'is-vuln'}`;
+      v.textContent = c.val;
+      box.append(k, v);
+      return box;
+    })
+  );
+}
+
+function renderReversing() {
+  if (!state.session) return;
+  const select = el('rev-binary');
+  if (!select) return;
+
+  let elfs = [];
+  try {
+    elfs = JSON.parse(state.session.list_elf_binaries_json());
+  } catch {
+    elfs = [];
+  }
+
+  if (elfs.length === 0) {
+    select.replaceChildren();
+    renderChecksecBar(null, true);
+    el('rev-analysis-pre').textContent = 'No hay binarios ELF64 disponibles en el VFS.';
+    return;
+  }
+
+  if (!elfs.some(item => item.path === state.revBinary)) {
+    state.revBinary = elfs[0].path;
+  }
+
+  select.replaceChildren(
+    ...elfs.map(item => {
+      const opt = document.createElement('option');
+      opt.value = item.path;
+      opt.textContent = item.path;
+      opt.selected = item.path === state.revBinary;
+      return opt;
+    })
+  );
+
+  const sysVal = state.session.execute('sysctl kernel.randomize_va_space');
+  const aslrEnabled = !sysVal.endsWith('= 0');
+  const aslrBtn = el('rev-aslr-toggle');
+  if (aslrBtn) aslrBtn.textContent = aslrEnabled ? 'ASLR: ON (2)' : 'ASLR: OFF (0)';
+
+  const selectedElf = elfs.find(item => item.path === state.revBinary) ?? elfs[0];
+  renderChecksecBar(selectedElf, aslrEnabled);
+
+  const binPath = quoteArg(selectedElf.path);
+  let analysisText = '';
+  if (state.revMode === 'disass') analysisText = state.session.execute(`objdump -d ${binPath}`);
+  else if (state.revMode === 'rop') analysisText = state.session.execute(`ropgadget ${binPath}`);
+  else if (state.revMode === 'syms') analysisText = state.session.execute(`readelf -s ${binPath}`);
+  else if (state.revMode === 'vmmap') analysisText = state.session.execute(`gdb ${binPath} vmmap`);
+  else if (state.revMode === 'xxd') analysisText = state.session.execute(`xxd ${binPath}`);
+
+  el('rev-analysis-pre').textContent = analysisText;
 }
 
 function refresh(action) {
@@ -495,8 +581,9 @@ function refresh(action) {
   el('tree').textContent = state.session.execute('tree -L 2 /');
   renderExplorer(cwd);
   renderSnapshots();
-  renderProcessesAndServices();
-  renderDmesg();
+  if (state.activeTab === 'processes') renderProcessesAndServices();
+  if (state.activeTab === 'dmesg') renderDmesg();
+  if (state.activeTab === 'reversing') renderReversing();
 }
 
 function clearLog() {
@@ -527,9 +614,15 @@ function startSession() {
   previous?.free?.();
   state.paused = false;
   state.snapshotSeq = 1;
+  state.revBinary = '/opt/ctf/vuln_stack';
   state.ttyLogs = { tty1: [], tty2: [], monitor: [] };
   el('vm-power-label').textContent = 'Encendida';
   el('vm-pause').textContent = 'Pausar VM';
+  if (el('cyclic-output')) el('cyclic-output').textContent = 'Genera un patrón De Bruijn o busca el offset de un crash (ej. aaad -> 12).';
+  if (el('pwn-output')) {
+    el('pwn-output').className = 'dmesg-pre rev-compact';
+    el('pwn-output').textContent = 'Listo para ejecutar payload contra el binario seleccionado.';
+  }
   input.disabled = false;
   resetLine();
   el('preview-box').hidden = true;
@@ -560,6 +653,7 @@ function switchTab(tabName) {
   el('view-console').hidden = !isConsole;
   el('view-processes').hidden = tabName !== 'processes';
   el('view-dmesg').hidden = tabName !== 'dmesg';
+  el('view-reversing').hidden = tabName !== 'reversing';
 
   if (isConsole) {
     renderActiveLog();
@@ -569,6 +663,8 @@ function switchTab(tabName) {
     renderProcessesAndServices();
   } else if (tabName === 'dmesg') {
     renderDmesg();
+  } else if (tabName === 'reversing') {
+    renderReversing();
   }
 }
 
@@ -592,12 +688,90 @@ el('vm-snapshot').onclick = () => {
   state.snapshotSeq += 1;
   state.session.save_snapshot(name);
   renderSnapshots();
-  renderDmesg();
+  if (state.activeTab === 'dmesg') renderDmesg();
   feedback(`Instantánea '${name}' guardada.`);
 };
 
 el('refresh-ps').onclick = renderProcessesAndServices;
 el('refresh-dmesg').onclick = renderDmesg;
+
+el('rev-binary').onchange = event => {
+  state.revBinary = event.target.value;
+  renderReversing();
+};
+
+el('rev-refresh').onclick = renderReversing;
+
+el('rev-aslr-toggle').onclick = () => {
+  if (!state.session) return;
+  const cur = state.session.execute('sysctl kernel.randomize_va_space');
+  const nextVal = cur.endsWith('= 0') ? '2' : '0';
+  state.session.execute(`sysctl kernel.randomize_va_space=${nextVal}`);
+  renderReversing();
+  feedback(`ASLR del kernel ajustado a ${nextVal === '2' ? 'ON (2)' : 'OFF (0)'}.`);
+};
+
+for (const btn of document.querySelectorAll('.rev-mode-btn')) {
+  btn.onclick = () => {
+    state.revMode = btn.dataset.revMode;
+    for (const other of document.querySelectorAll('.rev-mode-btn')) {
+      other.classList.toggle('is-active', other === btn);
+    }
+    renderReversing();
+  };
+}
+
+el('cyclic-gen').onclick = () => {
+  if (!state.session) return;
+  const n = Number(el('cyclic-len').value) || 80;
+  const out = state.session.execute(`cyclic ${n}`);
+  el('cyclic-output').textContent = out;
+};
+
+function runCyclicFind() {
+  if (!state.session) return;
+  const needle = el('cyclic-needle').value.trim();
+  if (!needle) return;
+  const out = state.session.execute(`cyclic -l ${quoteArg(needle)}`);
+  el('cyclic-output').textContent = out;
+}
+
+el('cyclic-find').onclick = runCyclicFind;
+el('cyclic-needle').onkeydown = event => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    runCyclicFind();
+  }
+};
+
+el('pwn-preset').onclick = () => {
+  state.revBinary = '/opt/ctf/vuln_stack';
+  el('pwn-payload').value = 'A*72+0x00401196';
+  renderReversing();
+  feedback('Payload win cargado para /opt/ctf/vuln_stack.');
+};
+
+function runPwnExploit() {
+  if (!state.session) return;
+  const binPath = quoteArg(state.revBinary || '/opt/ctf/vuln_stack');
+  const payload = el('pwn-payload').value.trim();
+  if (!payload) return;
+  const out = state.session.execute(`pwn ${binPath} ${payload}`);
+  const failed = state.session.failed();
+  const regs = state.session.execute(`gdb ${binPath} regs`);
+  const box = el('pwn-output');
+  box.className = `dmesg-pre rev-compact ${failed ? 'is-error' : out.includes('FLAG{') ? 'is-win' : ''}`;
+  box.textContent = `${out}\n\n${regs}`;
+  el('exit-code').textContent = `Salida ${state.session.last_exit_code()}`;
+}
+
+el('pwn-run').onclick = runPwnExploit;
+el('pwn-payload').onkeydown = event => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    runPwnExploit();
+  }
+};
 
 function renderCommands(filter = '') {
   const q = filter.trim().toLowerCase();

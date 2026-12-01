@@ -1,6 +1,6 @@
 # Terminal-L0L — Estación Virtual QEMU / WebAssembly
 
-Máquina virtual tipo POSIX desarrollada en **Rust + WebAssembly (`wasm-bindgen`)** con múltiples consolas TTY, monitor estilo **QEMU**, gestor de procesos y servicios `systemd`, registro de kernel (`dmesg`), editor de texto integrado (`nano`), ejecución de scripts `.sh` e instantáneas completas del sistema.
+Máquina virtual tipo POSIX desarrollada en **Rust + WebAssembly (`wasm-bindgen`)** con **Kernel 6.12-ebpf**, laboratorio interactivo de **Reversing y PWN**, trazado de kernel (`ebpf`, `strace`, `sysctl`), entorno de compilación (`cc`, `rustc`, `python3`, `git`), múltiples consolas TTY, monitor **QEMU**, gestor `systemd` e instantáneas completas.
 
 ---
 
@@ -10,14 +10,15 @@ Máquina virtual tipo POSIX desarrollada en **Rust + WebAssembly (`wasm-bindgen`
 .
 ├── Cargo.toml           # Crate Rust (cdylib + rlib) con optimización LTO para WASM
 ├── src/
-│   ├── lib.rs           # API #[wasm_bindgen] (Session, monitor QEMU, snapshots, ps/services)
+│   ├── lib.rs           # API #[wasm_bindgen] (Session, monitor QEMU, snapshots, ELFs, ps/services)
 │   ├── parser.rs        # Lexer/parser (comillas, escapes, $VAR, |, >, >>, ;, &&, ||)
-│   ├── vfs.rs           # Sistema de archivos virtual (/etc, /proc, /dev, /var/log, /home)
-│   └── commands.rs      # Más de 55 comandos POSIX, red virtual, paquetes, scripts y procesos
-├── index.html           # Interfaz de estación virtual (TTY1, TTY2, QEMU Monitor, Procesos, dmesg)
-├── css/style.css        # Tema oscuro/claro, tablas de alta densidad y tipografía tabular
+│   ├── vfs.rs           # VFS (/opt/ctf/*, /home/guest/proyectos/*, /proc/*, /var/log, /etc)
+│   ├── reversing.rs     # Perfilado ELF64, checksec, readelf, objdump, ROP gadgets, cyclic, xxd
+│   └── commands.rs      # Más de 75 comandos POSIX, kernel/eBPF, PWN, compiladores y red
+├── index.html           # Interfaz (TTY1, TTY2, Monitor QEMU, Procesos, Kernel/eBPF, Reversing/PWN)
+├── css/style.css        # Tema oscuro/claro, matrices checksec y tipografía tabular
 ├── js/
-│   ├── app.js           # Controlador de VM, pestañas TTY, editor integrado e instantáneas
+│   ├── app.js           # Controlador de VM, pestañas, laboratorio Reversing/PWN e instantáneas
 │   └── terminal.js      # Motor equivalente en ES Modules cuando aún no se compila pkg/
 ├── server.js            # Servidor estático Express en el puerto 3000
 └── package.json         # Scripts de Node.js (dev, start, build, lint)
@@ -51,7 +52,7 @@ Máquina virtual tipo POSIX desarrollada en **Rust + WebAssembly (`wasm-bindgen`
 cargo test
 ```
 
-Valida navegación VFS, tuberías, redirecciones, encadenamiento (`&&`/`||`/` ;`), servicios (`nginx`, `sshd`), red (`ping`, `curl`, `ss`), instantáneas (`savevm`/`loadvm`), scripts `.sh`, `sudo`/`su`, `cut`, `tr`, `base64` y permisos.
+Valida navegación VFS, tuberías, redirecciones, encadenamiento (`&&`/`||`/`;`), análisis ELF (`checksec`, `objdump`, `ropgadget`, `cyclic`), explotación `pwn`, sondas `ebpf`, `sysctl`, compiladores `cc`/`rustc`, `git` y servicios.
 
 ### Verificar sintaxis y lints de Rust
 
@@ -93,24 +94,41 @@ python3 -m http.server 3000
 
 ---
 
-## Capacidades de la máquina virtual
+## Capacidades avanzadas de la máquina virtual
 
-### Consolas y herramientas integradas
+### Laboratorio de Reversing y PWN (`/opt/ctf/`)
+- **`/opt/ctf/vuln_stack`**: Binario ELF64 sin Canary/NX/PIE con desbordamiento de pila en el offset `72` hacia `win` (`0x00401196`):
+  ```bash
+  checksec /opt/ctf/vuln_stack
+  objdump -d /opt/ctf/vuln_stack
+  pwn /opt/ctf/vuln_stack A*72+0x00401196
+  ```
+- **`/opt/ctf/heap_notes`**: Binario endurecido con `PIE`, `Full RELRO`, `Stack Canary`, `NX` y `CET / Shadow Stack`.
+- **`/opt/ctf/vault_rev`**: Crackme de ingeniería inversa con verificación XOR (`0x5a`).
+- **Banco visual en pestaña `Reversing / PWN`**: selector de binarios ELF, matriz `checksec`, conmutador en vivo de `ASLR` (`sysctl kernel.randomize_va_space`), vistas `objdump -d`, `ROP Gadgets`, `readelf -s`, `gdb vmmap`, `xxd`, generador/buscador `cyclic` y lanzador interactivo `pwn`.
+
+### Nivel Kernel, eBPF y Seguridad
+- **Sondas eBPF en vivo (`ebpf`)**: `kprobe/sys_execve`, `tp/syscalls/sys_enter_openat` y `xdp/eth0` con contadores reales en ejecución (`ebpf stat`, `ebpf attach/detach`).
+- **Trazado y endurecimiento**: `strace <cmd>`, `sysctl -a` / `sysctl clave=valor`, `seccomp`, `lsm` (`landlock v5`, `bpf`, `yama`) y `dmesg`.
+
+### Entorno de desarrollo integrado (`/home/guest/proyectos/`)
+- **`cc` / `gcc`**: Compila código C (`vuln.c`) a binarios ELF64 inspeccionables con `checksec`, `gdb` y `pwn` (soporta `-fno-stack-protector`, `-z execstack`, `-no-pie`, `-o`).
+- **`rustc`**: Compila programas Rust (`main.rs`) en binarios ELF64 con `CET+PIE`.
+- **`python3` y `git`**: Evaluador Pwntools (`p64(...)`, `'A'*72`) y flujo Git completo (`init`, `status`, `add`, `commit -m`, `log`) sobre el VFS.
+
+### Consolas, monitor QEMU y sistema
 - **TTY1 y TTY2**: Dos consolas independientes conectadas al mismo disco virtual, procesos y servicios.
-- **Monitor QEMU (`qemu>`)**:
-  - `info status` · `info mem` · `info block` · `info network` · `info snapshots`
-  - `savevm <nombre>` · `loadvm <nombre>` · `delvm <nombre>` · `system_reset`
-- **Procesos y servicios**: Tabla en vivo de procesos (`ps`) y demonios (`sshd`, `nginx`, `postgresql`, `dockerd`, `cron`) con inicio/detención desde terminal o interfaz.
-- **Kernel (`dmesg`)**: Búfer de arranque y eventos del sistema en `/var/log/syslog` y `/proc/*` (`/proc/cpuinfo`, `/proc/meminfo`, `/proc/version`, `/proc/uptime`).
-- **Editor integrado (`nano <archivo>`)**: Edita y guarda archivos directamente en el VFS (`Ctrl+S`).
-- **Instantáneas y respaldo**: Guarda/restaura estados completos en memoria y exporta/importa el VFS en formato JSON.
+- **Monitor QEMU (`qemu>`)**: `info status|mem|block|network|snapshots`, `savevm`, `loadvm`, `delvm`, `system_reset`.
+- **Editor integrado (`nano <archivo>`)**, servicios `systemd` (`sshd`, `nginx`, `postgresql`, `dockerd`, `cron`) y respaldo completo del VFS en JSON.
 
 ---
 
 ## Referencia de comandos
 
-- **Navegación e inspección**: `pwd`, `cd [ruta|~|-]`, `ls [-a] [-l]`, `tree [-L N]`, `find [ruta] [-name] [-type f|d]`, `stat`, `du`, `df [-h]`
-- **Archivos y edición**: `mkdir [-p]`, `rmdir`, `touch`, `cat [-n]`, `nano`, `cp [-r]`, `mv`, `rm [-r] [-f]`, `chmod <octal|+x>`
-- **Texto, tuberías y codificación**: `echo`, `tee [-a]`, `grep [-i] [-n] [-v]`, `head [-n]`, `tail [-n]`, `wc [-lwc]`, `sort [-ru]`, `uniq`, `nl`, `cut -d -f`, `tr`, `base64 [-d]`, `cksum`
-- **Sistema, red y paquetes**: `sh <script.sh>`, `ps`, `kill [-9]`, `service`, `systemctl`, `dmesg`, `free [-h]`, `ss`, `ping [-c N]`, `curl [-I]`, `pkg <list|install|remove>`, `id`, `su`, `sudo`, `uname [-a]`, `whoami`, `hostname`, `date`, `reboot`
-- **Shell y documentación**: `help`, `man <comando>`, `which`, `env`, `export`, `unset`, `alias`, `unalias`, `history`, `clear`, `reset`
+- **Reversing & PWN**: `checksec`, `readelf [-h|-S|-s]`, `objdump [-d]`, `strings [-n N]`, `xxd`, `ropgadget`, `cyclic [N | -l patron]`, `gdb [vmmap|regs|stack|disass]`, `pwn <bin> <payload>`
+- **Kernel & Tracing**: `strace`, `ebpf <list|stat|attach|detach>`, `sysctl [-a | k | k=v]`, `seccomp`, `lsm`, `dmesg`
+- **Desarrollo**: `cc`, `rustc`, `python3`, `git`, `sh`, `nano`
+- **Navegación e inspección**: `pwd`, `cd`, `ls [-a|-l]`, `tree [-L N]`, `find`, `stat`, `du`, `df [-h]`
+- **Archivos y filtros**: `mkdir [-p]`, `rmdir`, `touch`, `cat [-n]`, `cp [-r]`, `mv`, `rm [-rf]`, `chmod`, `echo`, `tee [-a]`, `grep [-inv]`, `head`, `tail`, `wc`, `sort [-ru]`, `uniq`, `nl`, `cut`, `tr`, `base64 [-d]`, `cksum`
+- **Sistema, red y shell**: `ps`, `kill`, `service`, `systemctl`, `free [-h]`, `ss`, `ping`, `curl`, `pkg`, `id`, `su`, `sudo`, `uname [-a]`, `env`, `export`, `unset`, `alias`, `unalias`, `history`, `which`, `help`, `man`, `clear`, `reset`, `reboot`
+

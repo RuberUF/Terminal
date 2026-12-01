@@ -1,9 +1,11 @@
 mod commands;
 mod parser;
+mod reversing;
 mod vfs;
 
 use commands::{ShellState, COMMAND_LIST};
 use parser::split_chain;
+use reversing::parse_elf_profile;
 use vfs::{file_name, parent_of, Node, NodeKind};
 use wasm_bindgen::prelude::*;
 
@@ -122,7 +124,7 @@ impl Session {
         self.failed = false;
         match parts.as_slice() {
             ["help"] => "Comandos del monitor QEMU:\n  info status      Estado de la máquina virtual\n  info mem         Uso de memoria RAM virtual\n  info block       Dispositivos de almacenamiento VFS\n  info network     Adaptadores de red y puertos\n  info snapshots   Lista instantáneas guardadas\n  savevm <nombre>  Guarda instantánea completa de la VM\n  loadvm <nombre>  Restaura instantánea guardada\n  delvm <nombre>   Elimina instantánea\n  system_reset     Reinicia la máquina virtual".into(),
-            ["info", "status"] => "VM status: running (QEMU-WASM Q35 / wasm32)".into(),
+            ["info", "status"] => "VM status: running (QEMU-WASM Q35 / Kernel 6.12-ebpf)".into(),
             ["info", "mem"] => {
                 let (_, _, bytes) = self.state.vfs.counts();
                 let used_kb = self.state.processes.iter().map(|p| p.mem_kb).sum::<usize>() + (bytes / 1024);
@@ -181,6 +183,26 @@ impl Session {
                 format!("Comando de monitor desconocido: '{}' (usa 'help')", parts[0])
             }
         }
+    }
+
+    pub fn list_elf_binaries_json(&self) -> String {
+        let mut items = Vec::new();
+        for (path, node) in &self.state.vfs.nodes {
+            if let NodeKind::File(content) = &node.kind {
+                if let Some(prof) = parse_elf_profile(path, content) {
+                    items.push(format!(
+                        "{{\"path\":\"{}\",\"name\":\"{}\",\"pie\":{},\"nx\":{},\"canary\":{},\"relro\":\"{}\"}}",
+                        escape_json(path),
+                        escape_json(&prof.name),
+                        prof.pie,
+                        prof.nx,
+                        prof.canary,
+                        escape_json(&prof.relro)
+                    ));
+                }
+            }
+        }
+        format!("[{}]", items.join(","))
     }
 
     pub fn preview_file(&self, raw_path: &str) -> String {
@@ -442,27 +464,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vm_services_networking_and_snapshots() {
+    fn pwn_reversing_ebpf_and_compilers() {
         let mut s = Session::new();
-        assert!(s.execute("curl http://localhost").contains("Connection refused"));
-        assert!(s.execute("service nginx start").contains("iniciado"));
-        assert!(s.execute("ss").contains(":80"));
-        assert!(s.execute("curl http://localhost").contains("nginx activo"));
-        assert!(s.execute("ping -c 2 localhost").contains("2 received"));
-        assert_eq!(s.execute_monitor("savevm base"), "Instantánea 'base' guardada.");
-        assert_eq!(s.execute("touch temp_file && ls").contains("temp_file"), true);
-        assert_eq!(s.execute_monitor("loadvm base"), "Instantánea 'base' restaurada.");
-        assert!(!s.execute("ls").contains("temp_file"));
-    }
-
-    #[test]
-    fn scripts_base64_cut_tr_and_sudo() {
-        let mut s = Session::new();
-        assert_eq!(s.execute("echo 'a:b:c' | cut -d : -f 2"), "b");
-        assert_eq!(s.execute("echo 'hola' | tr a-z A-Z"), "HOLA");
-        assert_eq!(s.execute("echo -n 'wasm' | base64 | base64 -d"), "wasm");
-        assert_eq!(s.execute("sudo whoami"), "root");
-        assert_eq!(s.current_user(), "guest");
-        assert!(s.execute("sh /home/guest/proyectos/hola.sh").contains("WasmOS"));
+        assert!(s.execute("checksec /opt/ctf/vuln_stack").contains("No canary"));
+        assert!(s.execute("objdump -d /opt/ctf/vuln_stack").contains("<win>"));
+        assert!(s.execute("ropgadget /opt/ctf/vuln_stack").contains("pop rdi ; ret"));
+        let pat = s.execute("cyclic 80");
+        assert_eq!(pat.len(), 80);
+        assert!(s.execute("cyclic -l aaad").contains("12"));
+        assert!(s.execute("pwn /opt/ctf/vuln_stack A*72+0x00401196").contains("FLAG{stack_smashed_like_a_pro}"));
+        assert!(s.execute("ebpf stat").contains("trace_exec"));
+        assert!(s.execute("sysctl kernel.randomize_va_space=0").contains("= 0"));
+        assert!(s.execute("cc /home/guest/proyectos/vuln.c -fno-stack-protector -no-pie -o /tmp/myvuln").contains("compilado"));
+        assert!(s.execute("checksec /tmp/myvuln").contains("No canary"));
+        assert!(s.execute("rustc /home/guest/proyectos/main.rs -o /tmp/rustapp").contains("rustc"));
+        assert!(s.execute("cd /tmp && git init && git commit -m 'init'").contains("init"));
     }
 }

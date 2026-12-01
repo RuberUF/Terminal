@@ -49,7 +49,8 @@
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tty2">TTY2</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="monitor">Monitor QEMU</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="processes">Procesos y servicios</button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="dmesg">Kernel (dmesg)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="dmesg">Kernel y eBPF</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="reversing">Reversing / PWN</button>
           </div>
 
           <div class="vm-controls">
@@ -148,10 +149,73 @@
         <div id="view-dmesg" class="panel-view" hidden>
           <div class="panel-section">
             <div class="panel-header">
-              <h2>Registro del kernel (dmesg)</h2>
+              <h2>Sondas eBPF y parámetros del kernel (sysctl)</h2>
               <button type="button" id="refresh-dmesg" class="btn-inline">Actualizar</button>
             </div>
+            <div class="kernel-grid">
+              <pre id="ebpf-output" class="dmesg-pre"></pre>
+              <pre id="sysctl-output" class="dmesg-pre"></pre>
+            </div>
+          </div>
+          <div class="panel-section">
+            <div class="panel-header">
+              <h2>Registro del kernel (dmesg)</h2>
+              <span class="muted-meta">Kernel 6.12.0-wasm64-ebpf · Landlock + Seccomp-BPF</span>
+            </div>
             <pre id="dmesg-output" class="dmesg-pre"></pre>
+          </div>
+        </div>
+
+        <div id="view-reversing" class="panel-view" hidden>
+          <div class="panel-section">
+            <div class="panel-header">
+              <h2>Laboratorio Reversing y PWN</h2>
+              <div class="rev-controls">
+                <label class="rev-label" for="rev-binary">Binario ELF</label>
+                <select id="rev-binary" class="rev-select" aria-label="Seleccionar binario ELF"></select>
+                <button type="button" id="rev-aslr-toggle" class="btn-inline">ASLR: ON (2)</button>
+                <button type="button" id="rev-refresh" class="btn-inline">Recargar</button>
+              </div>
+            </div>
+
+            <div id="rev-checksec-bar" class="checksec-grid" aria-label="Mitigaciones ELF"></div>
+
+            <div class="rev-subtabs" role="tablist" aria-label="Vistas de análisis ELF">
+              <button type="button" class="btn-inline rev-mode-btn is-active" data-rev-mode="disass">objdump -d</button>
+              <button type="button" class="btn-inline rev-mode-btn" data-rev-mode="rop">ROP Gadgets</button>
+              <button type="button" class="btn-inline rev-mode-btn" data-rev-mode="syms">readelf -s</button>
+              <button type="button" class="btn-inline rev-mode-btn" data-rev-mode="vmmap">gdb vmmap</button>
+              <button type="button" class="btn-inline rev-mode-btn" data-rev-mode="xxd">xxd</button>
+            </div>
+
+            <pre id="rev-analysis-pre" class="dmesg-pre rev-code"></pre>
+          </div>
+
+          <div class="panel-section">
+            <div class="panel-header">
+              <h2>Banco de exploits (Cyclic + PWN)</h2>
+              <button type="button" id="pwn-preset" class="btn-inline">Cargar payload win</button>
+            </div>
+
+            <div class="pwn-tools-grid">
+              <div class="pwn-card">
+                <div class="pwn-row">
+                  <input type="number" id="cyclic-len" class="toolbar-search rev-input-sm" value="80" min="4" max="2048" aria-label="Longitud del patrón cyclic">
+                  <button type="button" id="cyclic-gen" class="btn-inline">Generar cyclic</button>
+                  <input type="text" id="cyclic-needle" class="toolbar-search rev-input-md" placeholder="aaad o 0x64616161" aria-label="Patrón o dirección para offset">
+                  <button type="button" id="cyclic-find" class="btn-inline">Buscar offset</button>
+                </div>
+                <pre id="cyclic-output" class="dmesg-pre rev-compact"></pre>
+              </div>
+
+              <div class="pwn-card">
+                <div class="pwn-row">
+                  <input type="text" id="pwn-payload" class="toolbar-search rev-input-grow mono" value="A*72+0x00401196" placeholder="Ej. A*72+0x00401196" aria-label="Payload de explotación">
+                  <button type="button" id="pwn-run" class="btn-primary">Ejecutar pwn</button>
+                </div>
+                <pre id="pwn-output" class="dmesg-pre rev-compact"></pre>
+              </div>
+            </div>
           </div>
         </div>
       </main>

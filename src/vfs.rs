@@ -82,6 +82,8 @@ impl Vfs {
             "/home",
             "/home/guest",
             "/home/guest/proyectos",
+            "/opt",
+            "/opt/ctf",
             "/proc",
             "/tmp",
             "/var",
@@ -111,7 +113,7 @@ impl Vfs {
         nodes.insert(
             "/etc/os-release".into(),
             Node::file(
-                "NAME=\"WasmOS Linux\"\nVERSION=\"2.4 LTS (QEMU-WASM)\"\nID=wasmos\nPRETTY_NAME=\"WasmOS Linux 2.4 LTS\"\nKERNEL=\"6.8.0-wasm32\"\n",
+                "NAME=\"WasmOS Linux\"\nVERSION=\"2.6 LTS (QEMU-WASM Kernel 6.12)\"\nID=wasmos\nPRETTY_NAME=\"WasmOS Linux 2.6 LTS\"\nKERNEL=\"6.12.0-wasm64-ebpf\"\n",
                 0o644,
                 "root",
                 1,
@@ -138,7 +140,7 @@ impl Vfs {
         nodes.insert(
             "/etc/motd".into(),
             Node::file(
-                "WasmOS 2.4 LTS (QEMU-WASM Virtual Machine) · Kernel 6.8.0-wasm32\nEscribe 'help' para ver los comandos, 'man <cmd>' para ayuda o 'nano archivo' para editar.",
+                "WasmOS 2.6 LTS (QEMU-WASM) · Kernel 6.12-ebpf · Reversing & PWN Lab\nComandos pro: checksec, readelf, objdump, ropgadget, cyclic, gdb, pwn, strace, ebpf, sysctl, cc, rustc, git",
                 0o644,
                 "root",
                 1,
@@ -147,7 +149,7 @@ impl Vfs {
         nodes.insert(
             "/docs/guia.txt".into(),
             Node::file(
-                "Guía del sistema WasmOS\n1. Sistema y VM: uname -a, dmesg, ps aux, free -h, df -h, systemctl status\n2. Red y servicios: ping localhost, ss, service nginx start, curl http://localhost\n3. Archivos y scripts: ls -la, tree, find, nano script.sh, sh script.sh\n4. Tuberías y filtros: cat, grep, head, tail, wc, sort, uniq, nl, cut, tr, tee, base64\n5. Privilegios y sesiones: id, sudo <cmd>, su root, env, export, alias",
+                "Guía avanzada WasmOS\n1. Reversing & PWN: checksec, readelf -s, objdump -d, strings, xxd, ropgadget, cyclic, gdb, pwn\n2. Kernel & Tracing: dmesg, strace <cmd>, ebpf list|stat, sysctl -a, seccomp, lsm\n3. Desarrollo: cc vuln.c -fno-stack-protector -no-pie -o app, rustc main.rs, python3 -c \"...\", git init\n4. Sistema & Red: ps, kill, systemctl, ss, ping, curl, pkg, sh script.sh, nano archivo",
                 0o644,
                 "root",
                 1,
@@ -156,7 +158,7 @@ impl Vfs {
         nodes.insert(
             "/home/guest/notas.txt".into(),
             Node::file(
-                "Notas de la máquina virtual\n- Usa las pestañas TTY1 / TTY2 para abrir múltiples consolas sobre el mismo disco virtual.\n- Usa QEMU Monitor para guardar instantáneas (savevm), restaurarlas (loadvm) o inspeccionar hardware.\n- Puedes iniciar nginx o postgresql con 'service nginx start' y probarlos con 'curl http://localhost'.",
+                "Retos en /opt/ctf:\n- /opt/ctf/vuln_stack: Stack overflow clásico (offset 72 -> win @ 0x00401196). Prueba:\n  pwn /opt/ctf/vuln_stack A*72+0x00401196\n- /opt/ctf/heap_notes: Binario endurecido (PIE + Full RELRO + Canary + CET).\n- /opt/ctf/vault_rev: Crackme reversing (revisa strings y objdump -d).",
                 0o644,
                 "guest",
                 1,
@@ -165,12 +167,69 @@ impl Vfs {
         nodes.insert(
             "/home/guest/proyectos/hola.sh".into(),
             Node::file(
-                "#!/bin/wasm-sh\necho \"Iniciando diagnóstico de $HOSTNAME...\"\nuname -a\ndf -h\nps aux | wc -l\n",
+                "#!/bin/wasm-sh\necho \"Diagnóstico de $HOSTNAME...\"\nuname -a\nsysctl kernel.randomize_va_space\nebpf stat\n",
                 0o755,
                 "guest",
                 1,
             ),
         );
+        nodes.insert(
+            "/home/guest/proyectos/vuln.c".into(),
+            Node::file(
+                "#include <stdio.h>\n#include <stdlib.h>\n\nvoid win() {\n    system(\"/bin/sh\");\n}\n\nvoid vuln() {\n    char buf[64];\n    gets(buf);\n}\n\nint main() {\n    vuln();\n    return 0;\n}\n",
+                0o644,
+                "guest",
+                1,
+            ),
+        );
+        nodes.insert(
+            "/home/guest/proyectos/main.rs".into(),
+            Node::file(
+                "fn main() {\n    println!(\"Compilado con rustc en WasmOS 2.6!\");\n}\n",
+                0o644,
+                "guest",
+                1,
+            ),
+        );
+        nodes.insert(
+            "/home/guest/proyectos/exploit.py".into(),
+            Node::file(
+                "# Exploit Pwntools para /opt/ctf/vuln_stack\nprint('A'*72 + p64(0x00401196))\n",
+                0o644,
+                "guest",
+                1,
+            ),
+        );
+
+        // ELF64 binary images (encoded compactly with ELF magic prefix for strings/xxd)
+        nodes.insert(
+            "/opt/ctf/vuln_stack".into(),
+            Node::file(
+                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|PIE=0|NX=0|CANARY=0|RELRO=Partial|ENTRY=0x401050|WIN=0x00401196|BUF=72]gets\0puts\0system\0/bin/sh\0FLAG{stack_smashed_like_a_pro}\0",
+                0o755,
+                "root",
+                1,
+            ),
+        );
+        nodes.insert(
+            "/opt/ctf/heap_notes".into(),
+            Node::file(
+                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|PIE=1|NX=1|CANARY=1|RELRO=Full|CET=1|ENTRY=0x1140|HEAP=glibc-2.40-tcache]malloc\0free\0read\0tcache_entry_corrupted\0",
+                0o755,
+                "root",
+                1,
+            ),
+        );
+        nodes.insert(
+            "/opt/ctf/vault_rev".into(),
+            Node::file(
+                "\x7fELF\x02\x01\x01\x00[ELF64-x86_64|PIE=1|NX=1|CANARY=1|RELRO=Full|ENTRY=0x10a0|KEY=0x5a]xor_verify\0Access Denied\0FLAG{rev_xor_0x5a_master}\0",
+                0o755,
+                "root",
+                1,
+            ),
+        );
+
         nodes.insert(
             "/dev/null".into(),
             Node::file("", 0o666, "root", 1),
@@ -178,7 +237,7 @@ impl Vfs {
         nodes.insert(
             "/var/log/syslog".into(),
             Node::file(
-                "[boot] systemd[1]: Reached target Multi-User System.\n[boot] sshd[108]: Server listening on 0.0.0.0 port 22.\n",
+                "[boot] systemd[1]: Reached target Multi-User System.\n[boot] ebpf[12]: Loaded kprobe/sys_execve & xdp/eth0_filter.\n[boot] sshd[108]: Server listening on 0.0.0.0 port 22.\n",
                 0o644,
                 "root",
                 1,
@@ -272,7 +331,7 @@ impl Vfs {
         } else {
             self.require_dir(parent_of(&path))?;
         }
-        let tick = self.next_tick();
+        let tick = this_next_tick(self);
         match self.nodes.get_mut(&path) {
             Some(node) => {
                 if let NodeKind::File(ref mut existing) = node.kind {
@@ -496,6 +555,10 @@ impl Vfs {
         }
         (files, dirs, bytes)
     }
+}
+
+fn this_next_tick(vfs: &mut Vfs) -> u64 {
+    vfs.next_tick()
 }
 
 pub fn parent_of(path: &str) -> &str {
