@@ -1,21 +1,21 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="es">
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Terminal-L0L</title>
     <link href="css/style.css" rel="stylesheet">
+    <script type="module" src="./js/app.js"></script>
   </head>
   <body>
-  <div class="historial" id="historial">
-
-  </div>
-  <div class="prompt">
-    <label>terminal 1.0:</label>
-    <input type="text" id="comando">
-    <br><br><br>
-  </div>
-  <div class="imagen"><img src="imgs/noc1.png"></div>
+    <main>
+      <p>Los archivos son temporales: se pierden al recargar o cerrar la página.</p>
+      <div id="historial" role="log" aria-label="Historial de la terminal"></div>
+      <form class="prompt">
+        <label for="comando">terminal / $</label>
+        <input type="text" id="comando" autocomplete="off" spellcheck="false" disabled>
+      </form>
+    </main>
+    <img src="imgs/noc1.png" alt="">
   </body>
-  <script type="module" src="./js/app.js"></script>
 </html>
