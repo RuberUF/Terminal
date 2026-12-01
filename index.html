@@ -1,21 +1,111 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="es" data-theme="dark">
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Terminal-L0L</title>
+    <title>Terminal-L0L — Consola POSIX en WebAssembly</title>
+    <meta name="description" content="Terminal virtual POSIX construida en Rust y WebAssembly con sistema de archivos en memoria, tuberías, redirecciones y explorador interactivo.">
+    <meta property="og:title" content="Terminal-L0L — Consola POSIX en WebAssembly">
+    <meta property="og:description" content="Terminal virtual POSIX construida en Rust y WebAssembly con sistema de archivos en memoria, tuberías, redirecciones y explorador interactivo.">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link href="css/style.css" rel="stylesheet">
     <script type="module" src="./js/app.js"></script>
   </head>
   <body>
-    <main>
-      <p>Los archivos son temporales: se pierden al recargar o cerrar la página.</p>
-      <div id="historial" role="log" aria-label="Historial de la terminal"></div>
-      <form class="prompt">
-        <label for="comando">terminal / $</label>
-        <input type="text" id="comando" autocomplete="off" spellcheck="false" disabled>
-      </form>
-    </main>
-    <img src="imgs/noc1.png" alt="">
+    <header class="topbar">
+      <a href="/" class="brand">Terminal-L0L</a>
+
+      <div class="topbar-meta" aria-label="Estado de la sesión">
+        <span id="cwd" class="mono">/</span>
+        <span aria-hidden="true">·</span>
+        <span id="counts" class="tabular">0 archivos · 0 directorios</span>
+        <span aria-hidden="true">·</span>
+        <span id="bytes" class="tabular">0 B</span>
+        <span aria-hidden="true">·</span>
+        <span id="exit-code" class="tabular">Salida 0</span>
+        <span aria-hidden="true">·</span>
+        <span id="runtime-mode">Iniciando</span>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" id="theme" class="btn-secondary" aria-pressed="false">Tema claro</button>
+        <button type="button" id="reset" class="btn-primary" disabled>Reiniciar sesión</button>
+      </div>
+    </header>
+
+    <div class="workbench">
+      <main class="terminal-pane" aria-label="Consola interactiva">
+        <div class="pane-toolbar">
+          <div class="toolbar-left">
+            <label class="checkbox-control">
+              <input type="checkbox" id="remember">
+              <span>Recordar historial</span>
+            </label>
+            <span id="feedback" class="feedback-text" role="status" aria-live="polite"></span>
+          </div>
+
+          <div class="toolbar-right">
+            <input type="search" id="log-filter" class="toolbar-search" placeholder="Filtrar salida..." aria-label="Filtrar líneas de salida">
+            <button type="button" id="export-fs" class="btn-ghost" disabled>Exportar JSON</button>
+            <button type="button" id="copy" class="btn-ghost" disabled>Copiar</button>
+            <button type="button" id="clear" class="btn-ghost" disabled>Limpiar</button>
+          </div>
+        </div>
+
+        <div id="historial" class="terminal-log" role="log" aria-label="Historial de la terminal"></div>
+
+        <form class="prompt" autocomplete="off">
+          <label for="comando" id="prompt" class="prompt-label">guest@terminal:/ $</label>
+          <input type="text" id="comando" class="prompt-input" autocomplete="off" spellcheck="false" placeholder="Escribe un comando (ej. help, ls -la, cat /docs/guia.txt)" disabled>
+        </form>
+        <div id="completions" class="completions" hidden aria-live="polite"></div>
+      </main>
+
+      <aside class="inspector" aria-label="Inspector del sistema de archivos y comandos">
+        <section class="inspector-section">
+          <div class="section-header">
+            <h2>Explorador</h2>
+            <button type="button" id="up-dir" class="btn-inline" title="Subir al directorio padre" disabled>Subir ..</button>
+          </div>
+          <div id="explorer" class="explorer-list"></div>
+          <div id="preview-box" class="preview-box" hidden>
+            <div class="preview-header">
+              <span id="preview-title" class="mono"></span>
+              <button type="button" id="preview-close" class="btn-inline">Cerrar</button>
+            </div>
+            <pre id="preview-content" class="preview-content"></pre>
+          </div>
+        </section>
+
+        <section class="inspector-section">
+          <div class="section-header">
+            <h2>Árbol de archivos</h2>
+            <span id="last" class="muted-meta mono">inicio</span>
+          </div>
+          <pre id="tree" class="tree-view"></pre>
+        </section>
+
+        <section class="inspector-section">
+          <div class="section-header">
+            <h2>Comandos</h2>
+            <input type="search" id="cmd-filter" class="cmd-search" placeholder="Buscar..." aria-label="Buscar comando">
+          </div>
+          <div id="commands" class="command-grid"></div>
+        </section>
+
+        <section class="inspector-section mascot-section">
+          <div class="mascot-frame">
+            <img src="imgs/noc1.png" alt="Ilustración de Terminal-L0L" referrerpolicy="no-referrer" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
+            <div class="mascot-fallback" style="display:none">
+              <span class="mono">WASM</span>
+              <span>Sistema local en memoria</span>
+            </div>
+          </div>
+          <p class="storage-note">Los archivos son temporales en memoria; usa «Exportar JSON» para guardar una copia.</p>
+        </section>
+      </aside>
+    </div>
   </body>
 </html>
